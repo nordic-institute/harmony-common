@@ -24,6 +24,15 @@ private val EXCLUDED_METADATA = listOf(
   "**/.gitignore"
 )
 
+private val SUBBUILD_DESCRIPTOR_PATTERNS = listOf(
+  "**/package.json",
+  "**/package-lock.json",
+  "**/angular.json",
+  "**/tsconfig*.json",
+  "**/.npmrc",
+  "**/.nvmrc"
+)
+
 internal fun Project.registerCompileWorkflow(
   component: ComponentConfig,
   cacheRestoreOnly: Provider<Boolean>
@@ -48,6 +57,7 @@ internal fun Project.registerCompileWorkflow(
       providers.provider {
         fileTree(component.compile.repoDir.get().asFile) {
           include("**/src/**")
+          include(SUBBUILD_DESCRIPTOR_PATTERNS)
           exclude(EXCLUDED_GENERATED_DIRS + EXCLUDED_METADATA)
         }.files
       }
