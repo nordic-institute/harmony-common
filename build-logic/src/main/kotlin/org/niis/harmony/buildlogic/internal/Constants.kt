@@ -53,7 +53,6 @@ internal object Constants {
     // dpkg-buildpackage flags
     const val FLAG_BINARY_ONLY: String = "-b"
     const val FLAG_FAKEROOT: String = "-rfakeroot"
-    const val FLAG_SIGN_KEY: String = "-k"
 
     // Flags used when building unsigned packages
     val UNSIGNED_FLAGS: List<String> = listOf("-us", "-uc")

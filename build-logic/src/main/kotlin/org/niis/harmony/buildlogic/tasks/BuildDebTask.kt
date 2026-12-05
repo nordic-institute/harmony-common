@@ -13,7 +13,6 @@ import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.Internal
-import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
@@ -22,10 +21,13 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import org.niis.harmony.buildlogic.internal.Constants
 import org.niis.harmony.buildlogic.internal.Mappers
+import org.niis.harmony.buildlogic.internal.utils.DebianChangesFile
 import org.niis.harmony.buildlogic.internal.utils.ProcessRunner
 import org.niis.harmony.buildlogic.models.DebBuildMarker
 import org.niis.harmony.buildlogic.models.PullPolicy
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.SequenceInputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import javax.inject.Inject
@@ -72,12 +74,10 @@ abstract class BuildDebTask @Inject constructor(
   @get:PathSensitive(PathSensitivity.NONE)
   abstract val stagingFingerprint: RegularFileProperty
 
-  @get:Input
-  @get:Optional
+  @get:Internal
   abstract val debKeyId: Property<String>
 
-  @get:Input
-  @get:Optional
+  @get:Internal
   abstract val gpgHome: Property<String>
 
   @get:Input
@@ -95,21 +95,10 @@ abstract class BuildDebTask @Inject constructor(
   @get:OutputFile
   abstract val markerFile: RegularFileProperty
 
-  init {
-    outputs.cacheIf("Signing makes artifacts host-dependent") {
-      !debSign.get()
-    }
-  }
-
   private data class Workspace(
     val rootDir: File,
     val sourceDir: File,
     val debianDir: File
-  )
-
-  private data class SigningSetup(
-    val gpgHomeCopy: File,
-    val env: Map<String, String>
   )
 
   @TaskAction
@@ -127,7 +116,7 @@ abstract class BuildDebTask @Inject constructor(
 
     val workspace = setupWorkspace()
     prepareDebianDirectoryFromStaging(workspace)
-    val signingSetup = prepareSigningSetup(workspace)
+    val signingHome = validatedSigningHome()
 
     logger.lifecycle(
       "Building Debian package for component='{}', distro='{}', sign={}, dockerImage='{}:{}'",
@@ -138,15 +127,41 @@ abstract class BuildDebTask @Inject constructor(
       builderImageTag.get()
     )
 
-    try {
-      val dpkgArgs = buildDpkgCommandArgs()
-      executeInDocker(workspace, dpkgArgs, signingSetup)
+    val image = builderImage.get().takeIf { it.isNotBlank() }
+      ?: throw GradleException("Debian builder image repository is required (set harmony.deb.builder.image).")
+    val tag = builderImageTag.get().takeIf { it.isNotBlank() }
+      ?: throw GradleException("Debian builder image tag is required (set harmony.deb.builder.tag).")
+    val builderImageRef = "$image:$tag"
 
-      val publishedArtifacts = findAndPublishArtifacts(workspace.rootDir, debOutDir.get().asFile)
-      writeDeterministicMarker(publishedArtifacts)
-    } finally {
-      signingSetup?.gpgHomeCopy?.deleteRecursively()
+    pullBuilderImage(builderImageRef)
+    executeInDocker(
+      workspace,
+      builderImageRef,
+      listOf(
+        "dpkg-buildpackage",
+        Constants.DebianPackaging.FLAG_BINARY_ONLY,
+        Constants.DebianPackaging.FLAG_FAKEROOT
+      ) + Constants.DebianPackaging.UNSIGNED_FLAGS
+    )
+
+    val changesFile = findChangesFile(workspace.rootDir)
+    var artifactsToPublish = parseArtifactsFromChangesFile(changesFile, workspace.rootDir)
+
+    if (signingHome != null) {
+      val keyId = debKeyId.get()
+      val buildInfoFile = changesFile.resolveSibling("${changesFile.nameWithoutExtension}.buildinfo")
+      signFile(buildInfoFile, signingHome, keyId)
+      executeInDocker(
+        workspace,
+        builderImageRef,
+        listOf("dpkg-genchanges", "-b", "-O/build/${changesFile.name}")
+      )
+      signFile(changesFile, signingHome, keyId)
+      artifactsToPublish = parseArtifactsFromChangesFile(changesFile, workspace.rootDir)
     }
+
+    val publishedArtifacts = publishArtifacts(artifactsToPublish, debOutDir.get().asFile)
+    writeDeterministicMarker(publishedArtifacts)
   }
 
   private fun setupWorkspace(): Workspace {
@@ -172,14 +187,6 @@ abstract class BuildDebTask @Inject constructor(
     fileSystemOperations.copy {
       from(debSource)
       into(workspace.debianDir)
-    }
-
-    val serviceNamePlaceholder = workspace.debianDir.resolve("service")
-    if (serviceNamePlaceholder.isFile) {
-      val finalServiceFile = workspace.debianDir.resolve("${packageName.get()}.service")
-      check(serviceNamePlaceholder.renameTo(finalServiceFile)) {
-        "Failed to rename service placeholder '${serviceNamePlaceholder.name}' to '${finalServiceFile.name}'."
-      }
     }
 
     validateInstallFile(workspace, stagingRoot)
@@ -268,22 +275,7 @@ abstract class BuildDebTask @Inject constructor(
     )
   }
 
-  private fun buildDpkgCommandArgs(): List<String> {
-    val command = mutableListOf(
-      Constants.DebianPackaging.FLAG_BINARY_ONLY,
-      Constants.DebianPackaging.FLAG_FAKEROOT
-    )
-    if (debSign.get()) {
-      val key = requireSigningKeyId()
-      command.add("${Constants.DebianPackaging.FLAG_SIGN_KEY}$key")
-    } else {
-      command.addAll(Constants.DebianPackaging.UNSIGNED_FLAGS)
-    }
-
-    return command
-  }
-
-  private fun prepareSigningSetup(workspace: Workspace): SigningSetup? {
+  private fun validatedSigningHome(): File? {
     if (!debSign.get()) {
       return null
     }
@@ -295,22 +287,10 @@ abstract class BuildDebTask @Inject constructor(
           "Set 'harmony.${component.get()}.deb.gpgHome' or 'harmony.deb.gpgHome'."
       )
 
-    val hostHome = project.file(configuredHome).absoluteFile
+    val hostHome = File(configuredHome)
     require(hostHome.isDirectory) {
       "Configured GnuPG home '${hostHome.absolutePath}' does not exist or is not a directory."
     }
-
-    val copyTarget = workspace.rootDir.resolve("gnupg-home").apply {
-      deleteRecursively()
-      mkdirs()
-    }
-    fileSystemOperations.copy {
-      from(hostHome)
-      into(copyTarget)
-    }
-    copyTarget.setReadable(true, true)
-    copyTarget.setWritable(true, true)
-    copyTarget.setExecutable(true, true)
 
     logger.info(
       "Using GnuPG home '{}' to sign component='{}' with key '{}'",
@@ -319,26 +299,31 @@ abstract class BuildDebTask @Inject constructor(
       keyId
     )
 
-    val containerHome = "/build/gnupg-home"
-    return SigningSetup(
-      gpgHomeCopy = copyTarget,
-      env = mapOf(
-        "GNUPGHOME" to containerHome,
-        "DEBSIGN_KEYID" to keyId,
-        "GPG_TTY" to "/dev/tty"
-      )
-    )
+    return hostHome
   }
 
-  private fun executeInDocker(workspace: Workspace, dpkgArgs: List<String>, signing: SigningSetup?) {
-    val image = builderImage.get().takeIf { it.isNotBlank() }
-      ?: throw GradleException("Debian builder image repository is required (set harmony.deb.builder.image).")
-    val tag = builderImageTag.get().takeIf { it.isNotBlank() }
-      ?: throw GradleException("Debian builder image tag is required (set harmony.deb.builder.tag).")
-    val builderImageRef = "$image:$tag"
+  private fun signFile(file: File, home: File, keyId: String) {
+    val signedFile = file.resolveSibling("${file.name}.asc")
+    logger.lifecycle("Signing Debian metadata: {}", file.name)
 
-    ensureBuilderImage(builderImageRef)
+    SequenceInputStream(file.inputStream(), ByteArrayInputStream(byteArrayOf(10))).use { input ->
+      execOps.exec {
+        commandLine(
+          "gpg", "--homedir", home.absolutePath, "--batch", "--no-tty",
+          "--weak-digest", "SHA1", "--weak-digest", "RIPEMD160",
+          "--utf8-strings", "--textmode", "--armor", "--openpgp",
+          "--personal-digest-preferences", "SHA512 SHA384 SHA256 SHA224",
+          "--local-user", keyId, "--output", signedFile.absolutePath, "--clearsign"
+        )
+        standardInput = input
+        isIgnoreExitValue = false
+      }
+    }
 
+    Files.move(signedFile.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+  }
+
+  private fun executeInDocker(workspace: Workspace, builderImageRef: String, containerCommand: List<String>) {
     val command = buildList {
       add(dockerExecutable.get())
       addAll(listOf("run", "--rm"))
@@ -347,15 +332,11 @@ abstract class BuildDebTask @Inject constructor(
       add("--env"); add("TZ=UTC")
       add("--env"); add("SOURCE_DATE_EPOCH=${sourceDateEpoch.get()}")
       add("--env"); add("STAGING_DIR=/staging")
-      signing?.env?.forEach { (key, value) ->
-        add("--env"); add("$key=$value")
-      }
       add("--volume"); add("${workspace.rootDir.absolutePath}:/build")
       add("--volume"); add("${stagingDeb.get().asFile.absolutePath}:/staging:ro")
       add("--workdir"); add("/build/source-package")
       add(builderImageRef)
-      add("dpkg-buildpackage")
-      addAll(dpkgArgs)
+      addAll(containerCommand)
     }
 
     execOps.exec {
@@ -364,7 +345,7 @@ abstract class BuildDebTask @Inject constructor(
     }
   }
 
-  private fun ensureBuilderImage(builderImageRef: String) {
+  private fun pullBuilderImage(builderImageRef: String) {
     val policy = builderPullPolicy.get()
 
     when (policy) {
@@ -377,7 +358,7 @@ abstract class BuildDebTask @Inject constructor(
           )
         }
         logger.lifecycle(
-          "Pulled builder image '{}'. Digest: {}",
+          "Pulled builder image '{}'. Pull output: {}",
           builderImageRef,
           result.stdout.lineSequence().lastOrNull()
         )
@@ -401,7 +382,7 @@ abstract class BuildDebTask @Inject constructor(
           )
         }
         logger.lifecycle(
-          "Pulled builder image '{}'. Digest: {}",
+          "Pulled builder image '{}'. Pull output: {}",
           builderImageRef,
           pullResult.stdout.lineSequence().lastOrNull()
         )
@@ -423,26 +404,18 @@ abstract class BuildDebTask @Inject constructor(
     }
   }
 
-  private fun findAndPublishArtifacts(buildRootDir: File, outputDir: File): List<File> {
-    outputDir.mkdirs()
-
+  private fun findChangesFile(buildRootDir: File): File {
     val changesFile = buildRootDir.walk()
       .filter { it.isFile && it.name.endsWith(".changes") }
       .maxByOrNull { it.lastModified() }
+      ?: throw GradleException("No .changes file found in ${buildRootDir.absolutePath} after dpkg-buildpackage.")
 
-    val artifactsToPublish = if (changesFile != null) {
-      logger.info("Found .changes file, parsing artifacts from: ${changesFile.name}")
-      parseArtifactsFromChangesFile(changesFile, buildRootDir)
-    } else {
-      logger.warn("No .changes file found in {}. Falling back to finding all .deb, .buildinfo files.", buildRootDir)
-      buildRootDir.walk()
-        .filter { it.isFile && (it.name.endsWith(".deb") || it.name.endsWith(".buildinfo")) }
-        .toList()
-    }
+    logger.info("Found .changes file, parsing artifacts from: ${changesFile.name}")
+    return changesFile
+  }
 
-    require(artifactsToPublish.isNotEmpty()) {
-      "Build succeeded but no Debian artifacts (.deb, .buildinfo) were found in ${buildRootDir.absolutePath}"
-    }
+  private fun publishArtifacts(artifactsToPublish: List<File>, outputDir: File): List<File> {
+    outputDir.mkdirs()
 
     val publishedFiles = mutableListOf<File>()
     artifactsToPublish.forEach { sourceFile ->
@@ -462,14 +435,17 @@ abstract class BuildDebTask @Inject constructor(
   }
 
   private fun parseArtifactsFromChangesFile(changesFile: File, baseDir: File): List<File> {
-    return changesFile.readLines()
-      .dropWhile { !it.trim().equals("Files:", ignoreCase = true) }
-      .drop(1)
-      .mapNotNull { line -> line.trim().split(Regex("\\s+")).lastOrNull() }
-      .map { baseDir.resolve(it) }
-      .filter { it.exists() }
-      .plus(changesFile)
-      .distinct()
+    val indexedFiles = DebianChangesFile.indexedFileNames(changesFile).map { baseDir.resolve(it) }
+
+    val missingFiles = indexedFiles.filterNot { it.exists() }
+    if (missingFiles.isNotEmpty()) {
+      throw GradleException(
+        "${changesFile.name} indexes files that dpkg-buildpackage did not leave in ${baseDir.absolutePath}: " +
+          missingFiles.joinToString { it.name }
+      )
+    }
+
+    return (indexedFiles + changesFile).distinct()
   }
 
   private fun requireSigningKeyId(): String {
