@@ -1,0 +1,220 @@
+#!/bin/bash
+
+[[ -n "${LIB_MATERIAL_INCLUDED:-}" ]] && return
+
+MATERIAL_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "${MATERIAL_LIB_DIR}/harmony-common" || return 1
+readonly MATERIAL_LIB_DIR
+readonly LIB_MATERIAL_INCLUDED=1
+
+readonly MATERIAL_LOCK_TTL_SECS=300
+readonly MATERIAL_LOCK_POLL_SECS=3
+readonly MATERIAL_LOCK_WAIT_TIMEOUT_SECS=600
+readonly MATERIAL_LOCK_WAIT_LOG_SECS=30
+
+readonly MATERIAL_LEASE_NAME=.harmony-generate.lease
+
+material_lock_held=0
+material_lease_fd=-1
+material_lease_file=""
+
+material::lock_dir() {
+  [[ -n "${HARMONY_SECURITY_DIR:-}" ]] \
+    || common::die "HARMONY_SECURITY_DIR must be set to place the generation lock. Run under the resolved component environment."
+  printf '%s/.harmony-generate.lock' "${HARMONY_SECURITY_DIR%/}"
+}
+
+material::lease_path() {
+  printf '%s/%s' "${HARMONY_SECURITY_DIR%/}" "${MATERIAL_LEASE_NAME}"
+}
+
+material::mtime() {
+  stat -c %Y "$1" 2>/dev/null
+}
+
+material::boot_id() {
+  cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf '%s' '-'
+}
+
+material::pid_namespace() {
+  readlink /proc/self/ns/pid 2>/dev/null || printf '%s' '-'
+}
+
+# On Linux, /proc witnesses process existence regardless of its owner.
+material::pid_alive() {
+  [[ -e "/proc/$1" ]]
+}
+
+material::lock_holder() {
+  local owner_node
+  if read -r owner_node _ < "$1/owner" 2>/dev/null && [[ -n "${owner_node}" ]]; then
+    printf '%s' "${owner_node}"
+  else
+    printf '%s' 'unknown'
+  fi
+}
+
+material::lock_is_own_residue() {
+  local lock_dir="$1" this_node="$2" this_boot="$3" this_ns="$4"
+  local owner_node owner_pid owner_boot owner_ns
+  read -r owner_node owner_pid owner_boot owner_ns < "${lock_dir}/owner" 2>/dev/null || return 1
+  [[ "${owner_node}" == "${this_node}" ]] || return 1
+  [[ -n "${owner_boot}" && "${owner_boot}" != "-" && "${owner_boot}" == "${this_boot}" ]] || return 1
+  [[ -n "${owner_ns}" && "${owner_ns}" != "-" && "${owner_ns}" == "${this_ns}" ]] || return 1
+  [[ "${owner_pid}" =~ ^[0-9]+$ ]] || return 1
+  ! material::pid_alive "${owner_pid}"
+}
+
+material::lease_try() {
+  local lease="$1"
+  # the group scopes the silence to the open: a redirection on exec itself
+  # would stay with the shell
+  { exec {material_lease_fd}<>"${lease}"; } 2>/dev/null \
+    || common::die "Cannot open the generation lease '${lease}'. The security directory must be writable by the service user."
+  material_lease_file="${lease}"
+  local status=0
+  flock -n "${material_lease_fd}" || status=$?
+  case "${status}" in
+    0) return 0 ;;
+    1) material::lease_close; return 1 ;;
+    *)
+      material::lease_close
+      common::die "Cannot lock the generation lease '${lease}' (flock exited ${status}). When nodes share the security directory, its filesystem must make advisory file locks visible to every node."
+      ;;
+  esac
+}
+
+# The unlock is explicit because the lock lives on the open file description
+# and a copy of the descriptor a child inherited would otherwise keep it.
+material::lease_close() {
+  (( material_lease_fd >= 0 )) || return 0
+  flock -u "${material_lease_fd}" 2>/dev/null \
+    || common::log WARN "Could not unlock the generation lease explicitly, it is released when the last copy of its descriptor closes. [lease=${material_lease_file}]"
+  exec {material_lease_fd}>&-
+  material_lease_fd=-1
+  material_lease_file=""
+}
+
+material::publish_claim() {
+  local lock_dir="$1"
+  mkdir "${lock_dir}" 2>/dev/null || return 1
+  printf '%s %s %s %s\n' "$2" "$$" "$3" "$4" > "${lock_dir}/owner" 2>/dev/null || true
+  return 0
+}
+
+material::claim_under_lease() {
+  local lock_dir="$1" owner_node="$2" boot_id="$3" ns_id="$4"
+  if material::publish_claim "${lock_dir}" "${owner_node}" "${boot_id}" "${ns_id}"; then
+    return 0
+  fi
+
+  if material::lock_is_own_residue "${lock_dir}" "${owner_node}" "${boot_id}" "${ns_id}"; then
+    mv "${lock_dir}" "${lock_dir}.stale.${owner_node}.$$" 2>/dev/null || return 1
+    common::log WARN "Generation lock left by a previous start of this node that is no longer running, taking it over. [lock=${lock_dir}]"
+    material::publish_claim "${lock_dir}" "${owner_node}" "${boot_id}" "${ns_id}"
+    return $?
+  fi
+
+  local lock_mtime now
+  if lock_mtime="$(material::mtime "${lock_dir}")"; then
+    now="$(date +%s)"
+    if (( now - lock_mtime > MATERIAL_LOCK_TTL_SECS )); then
+      mv "${lock_dir}" "${lock_dir}.stale.${owner_node}.$$" 2>/dev/null || return 1
+      common::log WARN "Generation lock taken over from a stale owner. [lock=${lock_dir}]"
+      material::publish_claim "${lock_dir}" "${owner_node}" "${boot_id}" "${ns_id}"
+      return $?
+    fi
+  fi
+  return 1
+}
+
+material::lock_acquire() {
+  local lock_dir lease owner_node boot_id ns_id
+  command -v flock >/dev/null 2>&1 \
+    || common::die "flock (util-linux) is required to take the generation lease and is not on PATH."
+  lock_dir="$(material::lock_dir)" || return 1
+  lease="$(material::lease_path)"
+  owner_node="${HARMONY_NODE_ID:-$$}"
+  boot_id="$(material::boot_id)"
+  ns_id="$(material::pid_namespace)"
+
+  local elapsed=0 waiting=0 holder
+  while true; do
+    if material::lease_try "${lease}"; then
+      if material::claim_under_lease "${lock_dir}" "${owner_node}" "${boot_id}" "${ns_id}"; then
+        material_lock_held=1
+        if (( waiting )); then
+          common::log INFO "Generation lock acquired after waiting ${elapsed}s. [lock=${lock_dir}]"
+        else
+          common::log DEBUG "Generation lock acquired. [lock=${lock_dir}]"
+        fi
+        return 0
+      fi
+      material::lease_close
+    fi
+
+    holder="$(material::lock_holder "${lock_dir}")"
+    if (( elapsed >= MATERIAL_LOCK_WAIT_TIMEOUT_SECS )); then
+      common::die "Timed out after ${MATERIAL_LOCK_WAIT_TIMEOUT_SECS}s waiting for the generation lock '${lock_dir}' (held by '${holder}'). If no generation is running on any node sharing this security directory, remove the lock and restart: rm -rf '${lock_dir}'"
+    fi
+    if (( waiting == 0 )); then
+      waiting=1
+      common::log INFO "Waiting for the generation lock held by '${holder}'. [lock=${lock_dir}]"
+    elif (( elapsed % MATERIAL_LOCK_WAIT_LOG_SECS == 0 )); then
+      common::log WARN "Still waiting for the generation lock held by '${holder}' after ${elapsed}s. A lock whose owner has been silent for ${MATERIAL_LOCK_TTL_SECS}s is taken over. [lock=${lock_dir}]"
+    fi
+    sleep "${MATERIAL_LOCK_POLL_SECS}"
+    elapsed=$(( elapsed + MATERIAL_LOCK_POLL_SECS ))
+  done
+}
+
+material::lock_release() {
+  (( material_lock_held )) || return 0
+  local lock_dir
+  lock_dir="$(material::lock_dir)" || return 1
+  rm -rf "${lock_dir}"
+  rm -rf "${lock_dir}".stale.* 2>/dev/null || true
+  material::lease_close
+  material_lock_held=0
+  common::log DEBUG "Generation lock released. [lock=${lock_dir}]"
+}
+
+material::resolve_tls_cert_identity() {
+  local tls_fqdn="${HARMONY_TLS_FQDN:-$(hostname -f 2>/dev/null || hostname)}"
+  if [[ -z "${HARMONY_TLS_CERT_DN:-}" ]]; then
+    HARMONY_TLS_CERT_DN="CN=${tls_fqdn}"
+  fi
+
+  local san_default
+  if [[ "${tls_fqdn}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${tls_fqdn}" == *:* ]]; then
+    san_default="IP:${tls_fqdn}"
+  else
+    san_default="DNS:${tls_fqdn}"
+  fi
+  if [[ -z "${HARMONY_TLS_CERT_SAN:-}" ]]; then
+    HARMONY_TLS_CERT_SAN="${san_default}"
+  fi
+}
+
+material::run_provisioner() {
+  local classpath="$1"
+  shift
+  local main_status
+  # shellcheck disable=SC2312 # the process substitution is a logging tee for stderr and its own status carries no verdict
+  java -cp "${classpath}" "$@" \
+    2> >(while IFS= read -r line; do common::log ERROR "${line}"; done) \
+    | while IFS= read -r line; do common::log INFO "${line}"; done
+  main_status="${PIPESTATUS[0]}"
+  return "${main_status}"
+}
+
+material::provision_under_lock() {
+  material::lock_acquire
+  if ! "$@"; then
+    material::lock_release
+    common::die "Security material provisioning failed. The refusal above names what to do about it."
+  fi
+  material::lock_release
+}
+
