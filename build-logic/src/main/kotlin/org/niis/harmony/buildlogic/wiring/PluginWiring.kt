@@ -14,6 +14,7 @@ import org.niis.harmony.buildlogic.wiring.workflows.registerDebWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerDockerWorkflowForTarget
 import org.niis.harmony.buildlogic.wiring.workflows.registerPrintDockerBaseDigestsTask
 import org.niis.harmony.buildlogic.wiring.workflows.registerStagingWorkflows
+import org.niis.harmony.buildlogic.wiring.workflows.registerVerificationWorkflows
 
 object PluginWiring {
 
@@ -28,6 +29,7 @@ object PluginWiring {
   data class ToolProviders(
     val docker: Provider<String>,
     val git: Provider<String>,
+    val bash: Provider<String>,
     val execTimeoutSeconds: Provider<Long>
   )
 
@@ -37,6 +39,7 @@ object PluginWiring {
     val context = createBuildContext(root)
 
     root.registerCleanWorkflows(context.components.values)
+    root.registerVerificationWorkflows(context.tools)
 
     context.components.values.forEach { componentConfig ->
       registerComponentWorkflows(componentConfig, context)
@@ -61,6 +64,7 @@ object PluginWiring {
   private fun createToolProviders(root: Project): ToolProviders = ToolProviders(
     docker = root.providers.gradleProperty("harmony.exec.docker").orElse("docker"),
     git = root.providers.gradleProperty("harmony.exec.git").orElse("git"),
+    bash = root.providers.gradleProperty("harmony.exec.bash").orElse("bash"),
     execTimeoutSeconds = root.providers.gradleProperty("harmony.exec.timeoutSec")
       .map { it.toLong() }
       .orElse(120L)
