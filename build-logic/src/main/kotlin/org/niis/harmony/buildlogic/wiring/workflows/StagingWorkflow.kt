@@ -201,8 +201,8 @@ private fun Project.registerAssembleStagingTask(
 
     this.vars.set(vars)
     this.artifactClasspath.set(contentProviders.artifacts)
-    this.vendorFiles.set(contentProviders.vendors)
     this.projectPaths.set(contentProviders.projectPaths)
+    this.vendorFiles.set(contentProviders.vendors)
 
     this.stagingDir.set(outputDir)
     this.stagingFingerprint.set(fingerprintFile)

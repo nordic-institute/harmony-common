@@ -102,9 +102,13 @@ abstract class AssembleStagingTask @Inject constructor(
 
   private data class SourceIndexes(
     val artifacts: Map<String, File>,
-    val vendors: Map<String, File>,
-    val projectPaths: Map<String, List<File>>
+    val projectPaths: Map<String, List<File>>,
+    val vendors: Map<String, File>
   )
+
+  private companion object {
+    val JUNK_EXCLUDES = listOf("**/.DS_Store", "**/._*", "**/Thumbs.db", "**/desktop.ini")
+  }
 
   @TaskAction
   fun execute() {
@@ -186,6 +190,7 @@ abstract class AssembleStagingTask @Inject constructor(
         fileSystemOperations.copy {
           from(source)
           into(finalDestDir.toFile())
+          exclude(JUNK_EXCLUDES)
           applyVarsToRelativePath(this, activeVars)
           includeEmptyDirs = false
         }
@@ -195,6 +200,7 @@ abstract class AssembleStagingTask @Inject constructor(
         fileSystemOperations.copy {
           from(source)
           into(finalDestFile.parent.toFile())
+          exclude(JUNK_EXCLUDES)
           rename { finalDestFile.fileName.toString() }
           includeEmptyDirs = false
         }
@@ -219,12 +225,14 @@ abstract class AssembleStagingTask @Inject constructor(
       step.from, step.into, stripComponents, includes.size, excludes.size, hasRoutes
     )
 
-    sources.forEach { sourceFile ->
-      val fileTree = createFileTreeFromArchive(sourceFile)
+    val sourceTrees = sources.map { createFileTreeFromArchive(it) }
+    failIfUnmatchedIncludes("archive '${step.from}'", sourceTrees, includes, excludes)
 
+    sourceTrees.forEach { fileTree ->
       fileSystemOperations.copy {
         from(fileTree)
         applyFilters(this, includes, excludes)
+        exclude(JUNK_EXCLUDES)
         applyStripping(this, stripComponents)
         applyVarsToRelativePath(this, vars.get())
         into(baseDestination.toFile())
@@ -236,12 +244,44 @@ abstract class AssembleStagingTask @Inject constructor(
 
     if (hasRoutes) {
       try {
+        val routedTrees = listOf(layout.files(baseDestination.toFile()).asFileTree)
+        val routedLabel = "unpacked '${step.from}'"
         routes.forEach { route ->
+          val (routeIncludes, routeExcludes) = route.getFilters()
+          failIfUnmatchedIncludes(routedLabel, routedTrees, routeIncludes, routeExcludes)
           val routeDest = destination.resolve(normalizeAndValidatePath(route.into))
           copyRoutedContent(baseDestination, routeDest, route, epochSeconds)
         }
       } finally {
         baseDestination.toFile().deleteRecursively()
+      }
+    }
+  }
+
+  private fun failIfUnmatchedIncludes(
+    source: String,
+    trees: List<FileTree>,
+    includes: List<String>,
+    excludes: List<String>,
+  ) {
+    if (includes.isEmpty()) return
+    for (pattern in includes) {
+      val matched = trees.any { tree ->
+        tree.matching {
+          include(pattern)
+          if (excludes.isNotEmpty()) exclude(excludes)
+          exclude(JUNK_EXCLUDES)
+        }.files.isNotEmpty()
+      }
+      if (!matched) {
+        throw GradleException(
+          """
+          Manifest include pattern matched 0 files.
+            Pattern:  '$pattern'
+            Base:     $source
+            Manifest: ${manifestFile.get().asFile.absolutePath}
+          """.trimIndent()
+        )
       }
     }
   }
@@ -258,6 +298,7 @@ abstract class AssembleStagingTask @Inject constructor(
     fileSystemOperations.copy {
       from(sourceDir.toFile())
       applyFilters(this, includes, excludes)
+      exclude(JUNK_EXCLUDES)
       if (!commonPrefixSegments.isNullOrEmpty()) {
         applyPrefixStripping(this, commonPrefixSegments)
       }
@@ -271,13 +312,13 @@ abstract class AssembleStagingTask @Inject constructor(
 
   private fun buildSourceIndexes(): SourceIndexes {
     val artifacts = artifactClasspath.get().associate { it.alias.get() to it.file.get().asFile }
-    val vendors = vendorFiles.get().associate { it.alias.get() to it.file.get().asFile }
     val projectPaths = projectPaths.get().associate { bean ->
       val base = layout.projectDirectory.file(bean.relBasePath.get()).asFile
       bean.alias.get() to listOf(base)
     }
+    val vendors = vendorFiles.get().associate { it.alias.get() to it.file.get().asFile }
 
-    return SourceIndexes(artifacts, vendors, projectPaths)
+    return SourceIndexes(artifacts, projectPaths, vendors)
   }
 
   private fun availableList(map: Map<String, *>): String =
@@ -291,12 +332,6 @@ abstract class AssembleStagingTask @Inject constructor(
                    "Available aliases: ${availableList(indexes.artifacts)}")
         listOf(file)
       }
-      is VendorReference -> {
-        val file = indexes.vendors[reference.alias]
-          ?: throw GradleException("Unknown vendor alias '${reference.alias}'. " +
-                   "Available aliases: ${availableList(indexes.vendors)}")
-        listOf(file)
-      }
       is ProjectReference -> {
         val files = indexes.projectPaths[reference.path]
           ?: throw GradleException("Unknown project path '${reference.path}'. " +
@@ -305,6 +340,12 @@ abstract class AssembleStagingTask @Inject constructor(
           "Project path '${reference.path}' not found (required for this step/scope)."
         }
         files
+      }
+      is VendorReference -> {
+        val file = indexes.vendors[reference.alias]
+          ?: throw GradleException("Unknown vendor alias '${reference.alias}'. " +
+                   "Available aliases: ${availableList(indexes.vendors)}")
+        listOf(file)
       }
     }
   }

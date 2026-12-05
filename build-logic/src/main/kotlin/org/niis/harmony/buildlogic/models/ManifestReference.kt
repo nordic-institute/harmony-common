@@ -6,8 +6,8 @@ sealed interface ManifestReference {
   companion object {
     fun fromString(manifestString: String): ManifestReference {
       val artifactPrefix = "artifact:"
-      val vendorPrefix = "vendor:"
       val projectPrefix = "project:"
+      val vendorPrefix = "vendor:"
 
       return when {
         manifestString.startsWith(artifactPrefix) -> ArtifactReference(
