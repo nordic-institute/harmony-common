@@ -53,6 +53,8 @@ Image is loaded into your local Docker daemon, tagged with component version (e.
 
 ### Build without running tests
 
+The default Maven compile runs `clean verify`, so it executes and gates the unit and integration tests (a failing integration test fails the build). Skip both for a fast build:
+
 ```bash
 ./gradlew buildDebAp -Pharmony.compile.skipTests=true
 ```
@@ -72,13 +74,15 @@ The build system generates tasks dynamically based on components and distributio
 - `compileJavaSmp` - Compile the Service Metadata Publisher using Maven
 
 ### Debian Package Tasks
-- `buildDebAp` - Build Debian packages for all configured distributions (default: jammy, noble)
+- `buildDebAp` - Build Debian packages for all configured distributions (default: jammy, noble, resolute)
 - `buildDebSmp` - Build SMP Debian packages for all distributions
 - `buildDebAp<Distro>` - Build for specific distribution (e.g., `buildDebApJammy`)
 - `buildDebSmp<Distro>` - Build SMP for specific distribution
 
 ### Docker Image Tasks
-- `buildDockerAp` - Build Access Point Docker image
+- `buildDockerAp` - Build the Access Point Docker image
+- `buildDockerSmp` - Build the Service Metadata Publisher Docker image
+- `printDockerBaseDigestsAp` / `printDockerBaseDigestsSmp` - Print the digests of the component's base images as JSON, read from `components/<component>/packaging/docker/Dockerfile` with no compilation or staging
 
 ### Staging Tasks
 These run automatically as dependencies but can be invoked directly:
@@ -86,12 +90,14 @@ These run automatically as dependencies but can be invoked directly:
 - `assembleStagingApDeb<Distro>` - Prepare Debian build tree for AP
 - Similar tasks exist for SMP
 
+### Verification Tasks
+- `check` - Run the unit tests of the `build-logic` plugin and the Bats tests under `tests/` through `testShell`. It compiles no component and stages nothing.
+- `testShell` - Run the Bats tests under `tests/` alone. See [Run the repository's own tests](#run-the-repositorys-own-tests).
+
 ### Cleanup Tasks
-- `clean` - Remove `build/` directory
-- `cleanAll` - Comprehensive cleanup (build outputs, Maven projects)
-- `cleanAp` / `cleanSmp` - Component-specific cleanup
-- `cleanDebArtifactsAp` / `cleanDebArtifactsSmp` - Remove built `.deb` files only
-- `cleanStagingApDocker` - Remove Docker staging directory
+- `clean` - Remove the `build/` directory
+- `cleanAp` / `cleanSmp` - Remove every build output of the component under `build/` for all versions and distributions, the temporary directories of its compile, Docker and Debian tasks, and the `target/` directories of its Maven project. Shared tools, reports and the other component stay
+- `cleanAll` - Run `clean` and every component clean, so `build/` and the `target/` directories of every Maven project go
 
 ## Configuration
 
@@ -139,20 +145,18 @@ harmony.smp.version=X.Y.Z        # SMP version
 ```properties
 # Global settings (apply to all components unless overridden)
 harmony.compile.skipTests=false
-harmony.compile.maven.goals=clean,package
+harmony.compile.maven.goals=clean,verify
 harmony.compile.maven.profiles=
-harmony.compile.javaVersion=8
 
 # Component-specific overrides
 harmony.ap.compile.skipTests=true
-harmony.ap.compile.maven.profiles=tomcat,production
-harmony.ap.compile.javaVersion=11
+harmony.ap.compile.maven.profiles=tomcat,default-plugins,database,UI
 ```
 
 #### Debian Packages
 ```properties
-# Global distro list (default: jammy,noble)
-harmony.deb.distros=jammy,noble
+# Global distro list (default: jammy,noble,resolute)
+harmony.deb.distros=jammy,noble,resolute
 
 # Component-specific distros
 harmony.ap.deb.distros=jammy
@@ -175,7 +179,7 @@ harmony.ap.docker.tags=X.Y.Z,latest
 # Multi-platform builds (comma-separated, empty = host architecture)
 harmony.docker.platforms=linux/amd64,linux/arm64
 
-# Docker output mode: load | push | tar | oci-dir | oci-tar
+# Docker output mode: load | tar | oci-dir | oci-tar
 harmony.ap.docker.outputMode=load
 ```
 
@@ -191,13 +195,16 @@ harmony.vendor.s6overlay.version=...
 
 Additional metadata properties exist for each vendor (group coordinates, classifiers, extensions) - see `gradle.properties` for the complete configuration.
 
-**Note**: When changing vendor versions, you must update dependency verification metadata:
-```bash
-./gradlew --write-verification-metadata sha256 \
-  assembleStagingApDocker assembleStagingSmpDocker \
-  -Pharmony.compile.skipTests=true
-```
-This regenerates `gradle/verification-metadata.xml` with checksums for the new versions. The staging tasks download all dependencies including build-logic dependencies and scope-specific vendor dependencies like `s6-overlay` (docker-only).
+**Tomcat update review.** The service JVM starts without Tomcat's own launcher scripts, so the package carries what `catalina.sh` and `setclasspath.sh` would have added. When `harmony.vendor.tomcat.version` changes, compare the flags, the `--add-opens` list, the system properties and the classpath that the new version's `bin/catalina.sh` and `bin/setclasspath.sh` append before `exec` with:
+
+- `components/shared/overlays/common/usr/lib/component/lib/harmony-jvm`
+- `components/<component>/overlays/common/usr/share/harmony-<component>/jvm.options`
+- `components/shared/overlays/deb/usr/lib/component/bin/harmony-service-launch`
+- `components/<component>/overlays/docker/etc/s6-overlay/s6-rc.d/svc-harmony<component>/run`
+
+The last two own the platform arguments: the classpath, the JULI file and manager, `catalina.base`, `catalina.home` and the temporary directory. Port what changed, then regenerate the verification metadata as the note below says.
+
+**Note**: When changing vendor versions, regenerate `gradle/verification-metadata.xml` following the procedure in [Dependency Verification](#dependency-verification). Do **not** copy ad-hoc commands from other documents or memory: an incomplete regeneration produces a metadata file that passes locally but fails on a cold cache (CI, fresh checkouts, or after `--refresh-dependencies`).
 
 ### Complete Property Reference
 
@@ -210,6 +217,7 @@ Properties are organized by category. **Global or per-component** means you can 
 | `harmony.components`        | Components to build (CSV)                 | `ap,smp`                                                               |
 | `harmony.exec.docker`       | Docker CLI path                           | `docker`                                                               |
 | `harmony.exec.git`          | Git CLI path                              | `git`                                                                  |
+| `harmony.exec.bash`         | Bash that runs `testShell`                | `bash`                                                                 |
 | `harmony.exec.timeoutSec`   | External command timeout (seconds)        | `120`                                                                  |
 
 #### Component Version (Required, Per-Component)
@@ -223,18 +231,20 @@ Properties are organized by category. **Global or per-component** means you can 
 | Property                                       | Description                                           | Default                      |
 |------------------------------------------------|-------------------------------------------------------|------------------------------|
 | `harmony.compile.skipTests`                    | Skip Maven tests                                      | `false`                      |
-| `harmony.compile.maven.goals`                  | Maven goals to execute (CSV)                          | `clean,package`              |
+| `harmony.compile.maven.goals`                  | Maven goals to execute (CSV)                          | `clean,verify`               |
 | `harmony.compile.maven.profiles`               | Maven profiles to activate (CSV)                      | (empty)                      |
-| `harmony.compile.maven.localRepo`              | Path to a Maven local repo to reuse                   | (empty = isolated temp repo) |
-| `harmony.compile.javaVersion`                  | Java toolchain version                                | `8`                          |
+| `harmony.compile.maven.localRepo`              | Path to a Maven local repo to use instead of Maven's own | (empty = Maven's configured local repository, `~/.m2/repository` by default) |
+| `harmony.compile.javaVersion`                  | Java toolchain version                                | `21`                         |
 | `harmony.<component>.compile.repo`             | **Required**. Path to Maven project                   | (none)                       |
 | `harmony.<component>.compile.artifact.<alias>` | Per-component only. Path template for build artifacts | (none)                       |
 
 #### Debian Packaging (Global or Per-Component)
 
+`harmony.deb.builder.image`, `harmony.deb.builder.tag` and `harmony.deb.builder.pullPolicy` are global build settings. They do not have component overrides. The other packaging settings use the documented global default and component override rules.
+
 | Property                         | Description                                                         | Default                                                                |
 |----------------------------------|---------------------------------------------------------------------|------------------------------------------------------------------------|
-| `harmony.deb.distros`            | Ubuntu/Debian distributions to build (CSV)                          | `jammy,noble`                                                          |
+| `harmony.deb.distros`            | Ubuntu/Debian distributions to build (CSV)                          | `jammy,noble,resolute`                                                 |
 | `harmony.deb.sign`               | Sign packages with GPG                                              | `false`                                                                |
 | `harmony.deb.keyId`              | GPG key ID for signing (**required if `sign=true`**)                | (none)                                                                 |
 | `harmony.deb.gpgHome`            | Path to GnuPG home directory                                        | `$GNUPGHOME` or `~/.gnupg`                                             |
@@ -250,11 +260,12 @@ Properties are organized by category. **Global or per-component** means you can 
 | `harmony.docker.imageName`         | Docker image repository                                                     | `niis/harmony-<component>`  |
 | `harmony.docker.tags`              | Image tags (CSV)                                                            | Component version           |
 | `harmony.docker.platforms`         | Build platforms (CSV)                                                       | (empty = host architecture) |
-| `harmony.docker.outputMode`        | Output destination: `load`, `push`, `tar`, `oci-dir`, or `oci-tar`          | `load`                      |
+| `harmony.docker.outputMode`        | Output destination: `load`, `tar`, `oci-dir`, or `oci-tar`                  | `load`                      |
 | `harmony.docker.pullPolicy`        | When to pull base images in Dockerfile: `always`, `if-not-present`, `never` | `if-not-present`            |
 | `harmony.docker.provenanceEnabled` | Enable provenance attestation generation                                    | `false`                     |
 | `harmony.docker.trackBase`         | Track base image digests for reproducibility                                | `true`                      |
 | `harmony.docker.baseImageDigests`  | Pre-computed base image digests (JSON)                                      | (auto-resolved)             |
+| `harmony.docker.cache`             | BuildKit's layer cache, and in the archive modes Gradle's reuse of the task | `true`                      |
 
 ##### Pull Policies
 
@@ -299,7 +310,7 @@ These properties configure external dependencies like Tomcat, Liquibase, and JDB
 
 ### Build for a single distribution
 
-Instead of building for all distros (jammy, noble), build only what you need:
+Instead of building for all distros (jammy, noble, resolute), build only what you need:
 
 ```bash
 ./gradlew buildDebApJammy
@@ -313,11 +324,21 @@ Instead of building for all distros (jammy, noble), build only what you need:
 
 ### Force rebuild without cache
 
-Use `--rerun-tasks` to ignore up-to-date checks and `--no-build-cache` to disable the build cache:
+Scoped Docker clean:
 
 ```bash
-./gradlew buildDockerAp --rerun-tasks --no-build-cache
+./gradlew buildDockerAp -Pharmony.docker.cache=false
 ```
+
+Full compile, staging and Docker rerun:
+
+```bash
+./gradlew buildDockerAp -Pharmony.docker.cache=false --rerun-tasks --no-build-cache
+```
+
+`harmony.docker.cache=false` forces only the Docker task to execute without Gradle up-to-date, Gradle build-cache or BuildKit layer reuse. Add `--rerun-tasks --no-build-cache` only when the compile and staging chain must also run clean. Normal local and CI builds keep `harmony.docker.cache=true`.
+
+A persistent buildx builder keeps its own copy of the build context, which neither mode clears. Before a local image build whose content matters and that follows no new commit, run `docker buildx prune --all --force`, and confirm what the image carries by comparing a file inside it with the staged file by checksum.
 
 ### Build with custom version
 
@@ -357,6 +378,15 @@ To work on just the Access Point:
 ./gradlew clean buildDebAp buildDockerAp
 ```
 
+### Run the repository's own tests
+
+```bash
+./gradlew check
+./gradlew testShell -Pharmony.exec.bash=/opt/homebrew/bin/bash
+```
+
+`check` runs the unit tests of the `build-logic` plugin and the Bats tests under `tests/`, and `testShell` runs the Bats tests alone. The Bats tests need bash 5 or later: where the first `bash` on `PATH` is older, as on macOS, `harmony.exec.bash` names one. The JUnit report is written to `build/reports/bats/`. How a test is written and where it lives is described in [tests/README.md](tests/README.md).
+
 ## Advanced Topics
 
 ### Multi-Platform Docker Builds
@@ -366,22 +396,20 @@ To build images for multiple architectures (e.g., for ARM servers or Apple Silic
 ```bash
 ./gradlew buildDockerAp \
   -Pharmony.ap.docker.platforms=linux/amd64,linux/arm64 \
-  -Pharmony.ap.docker.outputMode=push
+  -Pharmony.ap.docker.outputMode=oci-tar
+docker load < build/docker/ap/1.0.0/image-oci.tar
+docker push niis/harmony-ap:1.0.0
 ```
 
 **Docker Output Modes:**
 
-The `outputMode` property controls how the built image is handled:
+The `outputMode` property controls how the built image is handled. The build never pushes an image: an image reaches a registry by loading its archive and pushing it with `docker push`.
 
 - **`load`** (default): Load image into local Docker daemon
   - Fast for local development
-  - Supports multi-platform with containerd image store (enabled by default in Docker Desktop; enable with `"features": {"containerd-snapshotter": true}` in `/etc/docker/daemon.json` on Linux)
+  - Supports multi-platform with containerd image store (enabled by default in Docker Desktop, on Linux enable it with `"features": {"containerd-snapshotter": true}` in `/etc/docker/daemon.json`)
   - Requires Docker daemon running locally
-
-- **`push`**: Push image to registry
-  - Supports multi-platform builds with manifest list
-  - Requires registry credentials configured (`docker login`)
-  - Image available for other systems to pull
+  - The Docker task runs buildx on every invocation in this mode, because the image lives in the daemon and is no output Gradle can check. BuildKit's layer cache answers an unchanged build
 
 - **`tar`**: Export image filesystem as tarball to `build/docker/<component>/<version>/image.tar`
   - Useful for extracting filesystem contents
@@ -399,6 +427,8 @@ The `outputMode` property controls how the built image is handled:
   - Load later with: `docker load < build/docker/ap/1.0.0/image-oci.tar`
   - Requires containerd image store for multi-platform `docker load` support
 
+In the three archive modes the archive is an output of the Docker task, so Gradle reuses the task while its inputs are unchanged and can restore the archive from the build cache.
+
 **CI Pipeline Example:**
 
 ```bash
@@ -409,8 +439,9 @@ The `outputMode` property controls how the built image is handled:
 docker load < build/docker/ap/1.0.0/image-oci.tar
 docker run --rm niis/harmony-ap:1.0.0 /test-script.sh
 
-# Publish job: Push to registry
-./gradlew buildDockerAp -Pharmony.ap.docker.outputMode=push
+# Publish job: Load the archive and push it
+docker load < build/docker/ap/1.0.0/image-oci.tar
+docker push niis/harmony-ap:1.0.0
 ```
 
 **Important notes:**
@@ -423,9 +454,9 @@ docker run --rm niis/harmony-ap:1.0.0 /test-script.sh
 
 ### Signing Debian Packages
 
-To sign `.deb` packages with GPG:
+Debian package signing signs the `.buildinfo` and `.changes` metadata with GPG. Their checksums identify the `.deb` package. Signing requires `gpg` on the host's `PATH`.
 
-1. Ensure your GPG key is available:
+1. Ensure your signing key is available to GPG on the host:
    ```bash
    gpg --list-secret-keys
    ```
@@ -441,16 +472,26 @@ To sign `.deb` packages with GPG:
    harmony.ap.deb.gpgHome=/path/to/.gnupg
    ```
 
+   The shared property is `harmony.deb.gpgHome`. The default is `GNUPGHOME` when set, otherwise `~/.gnupg`. Relative paths resolve against the harmony-common project directory. When using a custom home, pass `--homedir /path/to/.gnupg` to GPG when checking your keys.
+
 4. Build:
    ```bash
    ./gradlew buildDebAp
    ```
 
-**Security note**: The GPG home directory is copied into a local Docker build container (not transmitted over the network). The container is temporary and removed after the build completes. Your private key remains on your local machine and is never pushed to any remote system.
+The builder produces the package and unsigned metadata. GPG on the host then signs `.buildinfo`, the builder regenerates `.changes` with the signed file's checksums, and GPG signs `.changes` before the artifacts are published.
+
+With signing enabled, each invocation of the package task rebuilds the package and signs its metadata, even when its inputs have not changed. Compilation and staging can still be up to date. Builds without signing retain Gradle's up-to-date checks and build cache.
+
+Signing uses the agent for the configured GPG home. Leave an existing agent running. For a protected key, the agent needs a cached passphrase or a working host pinentry. The task does not collect passphrases or provide an interactive terminal. If GPG cannot complete either signature, the task fails before publishing the new artifacts.
+
+**Security note**: The task does not copy or mount the GPG home into the builder and does not export private keys. GPG uses the home on the host. Builds with signing disabled do not invoke host GPG or require a GPG home.
 
 ### Custom Debian Builder Image
 
 > **Image availability**: Builder images follow the lifecycle of the Harmony versions they support. Images for end-of-life versions may be removed after support ends. If you need long-term access to a specific builder image, consider mirroring it to your own registry.
+
+> **Builder release and target releases**: the builder image runs Ubuntu 24.04 (tag 1.0.0) and builds the packages of every supported target release. An `Architecture: all` package built on one release can fail to install on another through two channels, the compression dpkg-deb writes and the maintainer-script snippets and dependencies debhelper emits, so the packages are verified by installation on every supported release, one run per codename, and a builder move is complete only when that matrix is green.
 
 If you maintain a custom builder image with specific tooling:
 
@@ -462,25 +503,7 @@ If you maintain a custom builder image with specific tooling:
 
 #### Using Local Builder Images
 
-The build automatically attempts to pull the configured builder image but **will continue using a local copy if the pull fails**. This allows you to use custom local builder images without pushing to a registry.
-
-**To use a local builder image**:
-
-1. Build or tag your local image:
-   ```bash
-   docker build -t my-custom-builder:1.0 .
-   # or
-   docker tag existing-image:tag my-custom-builder:1.0
-   ```
-
-2. Configure the build to use it:
-   ```bash
-   ./gradlew buildDebAp \
-     -Pharmony.deb.builder.image=my-custom-builder \
-     -Pharmony.deb.builder.tag=1.0
-   ```
-
-The build will attempt to pull the image, show a warning if it fails, then proceed with your local image.
+Set `harmony.deb.builder.pullPolicy=never` to use an image already present in the local Docker engine. Set `harmony.deb.builder.image` and `harmony.deb.builder.tag` to that image. The build fails if the image is unavailable. With a pull policy that requests a pull, a failed pull fails the build. There is no fallback from a failed pull to a local image.
 
 ### Reproducible Builds
 
@@ -507,14 +530,19 @@ When `harmony.docker.trackBase=true` (default), the build resolves and records t
 - **Security monitoring**: Detect when base images have been updated with security patches
 - **Reproducibility**: Rebuild with the same base image by pinning digests
 
+Tracking reads the base images from the component's source Dockerfile, `components/<component>/packaging/docker/Dockerfile`, which the manifest copies into the Docker staging unchanged. `printDockerBaseDigestsAp` and `printDockerBaseDigestsSmp` print the same resolution as JSON.
+
+When tracking resolves a base map, or the caller supplies one, the single non-null entry becomes `BASE_IMAGE=image@digest` and the Dockerfile consumes it in `FROM`. A map with more than one non-null image is rejected because these images have one base. When tracking is disabled and no map is supplied, the Dockerfile uses its readable `ubuntu:24.04` default.
+
+The digest makes the selected Ubuntu root filesystem immutable and traceable. It does not pin packages installed later from live apt indexes, so two source rebuilds from the same base digest can install different package revisions. Preserve or restore the built OCI archive or its exact Gradle cache artifact when byte-identical replay is required.
+
 The digests are stored in the build marker file (`build/metadata/docker/<component>/<version>.json`) and follow the [OCI Image Spec](https://github.com/opencontainers/image-spec/blob/main/descriptor.md) format, supporting multiple algorithms (sha256, sha512, blake3).
 
 **Example marker output:**
 ```json
 {
   "baseImageDigests": {
-    "ubuntu:24.04": "sha256:abc123...",
-    "scratch": null
+    "ubuntu:24.04": "sha256:abc123..."
   }
 }
 ```
@@ -527,6 +555,70 @@ Note: The special `scratch` image (empty base) has no digest and is recorded as 
 ./gradlew buildDockerAp \
   -Pharmony.docker.baseImageDigests='{"ubuntu:24.04":"sha256:abc...","scratch":null}'
 ```
+
+### Dependency Verification
+
+The build uses Gradle's dependency verification with `gradle/verification-metadata.xml`, which records the SHA-256 of every binary artifact (jar, tarball, zip) the resolver touches. Gradle refuses to use any artifact whose hash is not registered, protecting the build from tampered artifacts in dependency repositories.
+
+#### What is not verified, and why
+
+`<verify-metadata>` is `false`: POM files, Ivy descriptors and Gradle module metadata are not checked. They carry no executable code, and a tampered one can only point at another artifact, which is itself verified. IntelliJ resolves the POM and module files of the Groovy sources outside any Gradle task (JetBrains IDEA-258328), so no regeneration can record them and verifying them breaks every IDE sync. Sources and javadoc jars are trusted by `<trusted-artifacts>` for the same reasons. Gradle's own build ships the same setting.
+
+#### When to regenerate
+
+Regenerate the metadata file whenever any of the following changes:
+
+- Vendor dependency versions in `gradle.properties` (`harmony.vendor.*.version`)
+- The Gradle wrapper version
+- Plugins declared in `settings.gradle.kts` or any `build.gradle.kts`
+- Dependencies in `build-logic/build.gradle.kts` or `build-logic/gradle/libs.versions.toml`
+- Maven dependencies in the component repositories that flow into staged artifacts
+
+#### Regeneration procedure
+
+The file records only the artifacts the resolver touches during the run, and the task list below decides which configurations get resolved, so always regenerate from a cold cache with the full list.
+
+```bash
+# 1. Stop the Gradle daemon to drop in-memory caches.
+./gradlew --stop
+
+# 2. Remove caches that mask cold resolution paths.
+#    The local Maven repo (~/.m2) and the Gradle build cache are not touched,
+#    so regeneration stays reasonably fast.
+rm -rf ~/.gradle/caches/modules-2/files-2.1
+rm -rf ~/.gradle/caches/modules-2/metadata-2.*
+rm -rf .gradle/configuration-cache
+
+# 3. Regenerate. Each task chain forces a distinct classpath:
+#    - help              -> settings classpath (foojay plugin)
+#    - :build-logic:test -> the build-logic test classpath (kotlin-test, JUnit platform, mockk)
+#    - dependencies      -> every resolvable configuration of the root project
+#    - assembleStaging*  -> Docker staging + vendor downloads + build-logic plugin
+#    - buildDeb*         -> deb staging for every configured Debian distribution
+./gradlew --write-verification-metadata sha256 --refresh-dependencies \
+  help :build-logic:test \
+  dependencies \
+  assembleStagingApDocker assembleStagingSmpDocker \
+  buildDebAp buildDebSmp \
+  -Pharmony.compile.skipTests=true
+```
+
+Notes:
+
+- `--refresh-dependencies` makes the run behave like a fresh consumer rather than like this machine.
+- `buildDebAp` and `buildDebSmp` cover every configured distribution. For Docker the staging tasks are enough, because `buildDocker*` adds nothing to Gradle's resolution.
+- Gradle never removes an entry whose consumer is gone: when a dependency leaves, its entries are removed by hand in the same change.
+
+#### Recovering from a verification failure
+
+A failure of the form
+
+```
+Dependency verification failed for configuration 'classpath'
+One artifact failed verification: <name>-<version>.jar (...)
+```
+
+usually means the last regeneration did not resolve the configuration that carries the artifact: run the full [Regeneration procedure](#regeneration-procedure) and commit the result with the change that exposed the gap. A failure naming a `.pom` or a `.module` means `<verify-metadata>` is no longer `false`. Only register artifacts whose provenance you trust, and investigate the dependency chain of one that comes from an unexpected source before adding it.
 
 ### CI/CD Integration
 
@@ -545,6 +637,7 @@ To leverage remote build cache in CI for faster rebuilds:
 ```bash
 ./gradlew --no-daemon --build-cache \
   buildDebAp buildDockerAp \
+  -Pharmony.ap.docker.outputMode=oci-tar \
   -Pharmony.build.number=${BUILD_NUMBER} \
   -Pharmony.ap.version=1.0.0 \
   -Pharmony.cache.url=https://artifactory.example.com/cache-repo/ \
@@ -563,6 +656,7 @@ To leverage remote build cache in CI for faster rebuilds:
 - `harmony.cache.discriminator` - Discriminates between builds: `<url>/<component>/<version>/<discriminator>/`
 - `harmony.cache.push=true` - Uploads build results to cache after successful build
 - `harmony.cache.restoreOnly=true` - (Optional) Fails if cache miss, useful for publish jobs
+- `harmony.ap.docker.outputMode=oci-tar` - Builds the image as an archive, the only form the Docker task stores in the cache and restores from it
 
 **Example cache paths:**
 - Without discriminator: `https://artifactory.example.com/cache-repo/ap/1.0.0/`
@@ -571,7 +665,7 @@ To leverage remote build cache in CI for faster rebuilds:
 **CI environment considerations:**
 - Use `--no-daemon` to avoid leaving background processes
 - Use `--build-cache` to enable remote caching
-- Authenticate to Docker registries before building if pushing images
+- Authenticate to Docker registries before pushing images
 - Set `harmony.exec.docker=docker` explicitly if needed
 - Archive outputs from `build/deb/` and `build/metadata/` for provenance
 - Use same `harmony.cache.discriminator` across jobs to share build artifacts via cache
@@ -624,19 +718,11 @@ Or upgrade to a Docker version that includes Buildx (Docker 19.03+).
    harmony.vendor.<name>.version=X.Y.Z
    ```
 
-2. If you changed vendor versions, update verification metadata:
-   ```bash
-   ./gradlew --write-verification-metadata sha256 \
-     assembleStagingApDocker assembleStagingSmpDocker \
-     -Pharmony.compile.skipTests=true
-   ```
+2. If you changed vendor versions, plugins, or any dependency declaration, regenerate the verification metadata using the procedure in [Dependency Verification](#dependency-verification). The procedure exists precisely because shorter recipes leave gaps that surface later on a cold cache.
 
-3. Check network access to dependency repositories (Maven Central, GitHub releases, Apache archives)
+3. Check network access to dependency repositories (Maven Central, GitHub releases, Apache archives).
 
-4. If verification keeps failing, you can temporarily disable it (not recommended for production):
-   ```bash
-   ./gradlew buildDebAp --no-dependency-verification
-   ```
+4. If verification keeps failing on a single artifact whose provenance you have audited, follow the recovery steps in [Recovering from a verification failure](#recovering-from-a-verification-failure). Disabling verification entirely (`--no-dependency-verification`) defeats the protection and must not be used for production builds.
 
 ### Permission denied on build directories
 
@@ -676,7 +762,7 @@ Or clean first:
 
 2. Verify Java version compatibility:
    ```properties
-   harmony.compile.javaVersion=11
+   harmony.compile.javaVersion=21
    ```
 
 3. Check Maven profiles are correct:
