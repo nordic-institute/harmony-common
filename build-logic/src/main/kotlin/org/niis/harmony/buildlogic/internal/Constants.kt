@@ -17,7 +17,7 @@ internal object Constants {
     const val DEFAULT_COMPILE_JAVA_VERSION: Int = 21
 
     // Debian packages
-    val DEFAULT_DEB_DISTROS: List<String> = listOf("jammy", "noble")
+    val DEFAULT_DEB_DISTROS: List<String> = listOf("jammy", "noble", "resolute")
     const val DEFAULT_DEB_SIGN_ENABLED: Boolean = false
     const val DEFAULT_DEB_BUILDER_IMAGE: String =
       "artifactory.niis.org/harmony-release-docker/niis/harmony-deb-builder"
