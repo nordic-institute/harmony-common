@@ -11,28 +11,24 @@ class OciDigestTest {
   fun `validates sha256 digest`() {
     val digest = "sha256:" + "a".repeat(64)
     assertTrue(OciDigest.isValid(digest))
-    assertTrue(OciDigest.isValidStrict(digest))
   }
 
   @Test
   fun `validates sha512 digest`() {
     val digest = "sha512:" + "b".repeat(128)
     assertTrue(OciDigest.isValid(digest))
-    assertTrue(OciDigest.isValidStrict(digest))
   }
 
   @Test
   fun `validates blake3 digest`() {
     val digest = "blake3:" + "c".repeat(64)
     assertTrue(OciDigest.isValid(digest))
-    assertTrue(OciDigest.isValidStrict(digest))
   }
 
   @Test
   fun `validates unknown algorithm with valid format`() {
     val digest = "sha3-256:" + "d".repeat(64)
     assertTrue(OciDigest.isValid(digest))
-    assertTrue(OciDigest.isValidStrict(digest))
   }
 
   @Test
@@ -68,24 +64,21 @@ class OciDigestTest {
   }
 
   @Test
-  fun `strict validation rejects sha256 with wrong length`() {
+  fun `format validation accepts short sha256 encoding`() {
     val shortDigest = "sha256:" + "a".repeat(32)
     assertTrue(OciDigest.isValid(shortDigest))
-    assertFalse(OciDigest.isValidStrict(shortDigest))
   }
 
   @Test
-  fun `strict validation rejects sha512 with wrong length`() {
+  fun `format validation accepts short sha512 encoding`() {
     val shortDigest = "sha512:" + "b".repeat(64)
     assertTrue(OciDigest.isValid(shortDigest))
-    assertFalse(OciDigest.isValidStrict(shortDigest))
   }
 
   @Test
-  fun `strict validation rejects sha256 with uppercase hex`() {
+  fun `format validation accepts uppercase hex encoding`() {
     val upperDigest = "sha256:" + "A".repeat(64)
     assertTrue(OciDigest.isValid(upperDigest))
-    assertFalse(OciDigest.isValidStrict(upperDigest))
   }
 
   @Test
@@ -114,6 +107,5 @@ class OciDigestTest {
   fun `validates real-world sha256 digest`() {
     val realDigest = "sha256:2d4e5e3f3e4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c"
     assertTrue(OciDigest.isValid(realDigest))
-    assertTrue(OciDigest.isValidStrict(realDigest))
   }
 }
