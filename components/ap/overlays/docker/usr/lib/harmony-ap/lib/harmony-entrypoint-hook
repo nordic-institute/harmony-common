@@ -1,0 +1,27 @@
+#!/bin/bash
+
+boot_hook::data_dir_set_by_operator() {
+  [[ -n "${HARMONY_DATA_DIR+set}" ]]
+}
+
+boot_hook::apply() {
+  if boot_hook::data_dir_set_by_operator; then
+    return 0
+  fi
+
+  local legacy_volume_content
+  legacy_volume_content="$(ls -A /var/opt/harmony-ap 2>/dev/null)" || true
+  if [[ -n "${legacy_volume_content}" ]]; then
+    export HARMONY_DATA_DIR="/var/opt/harmony-ap"
+    entrypoint_pre_resolve_derived+=(HARMONY_DATA_DIR)
+    common::log WARN "Detected data at legacy path /var/opt/harmony-ap. Using it as HARMONY_DATA_DIR."
+    common::log WARN "  To suppress this warning, set HARMONY_DATA_DIR=/var/opt/harmony-ap explicitly,"
+    common::log WARN "  or migrate your data to /var/lib/harmony-ap."
+  elif mountpoint -q /var/opt/harmony-ap 2>/dev/null; then
+    common::log ERROR "A volume is mounted at /var/opt/harmony-ap but contains no data."
+    common::log ERROR "  This path is no longer the default. Either:"
+    common::log ERROR "  - Set HARMONY_DATA_DIR=/var/opt/harmony-ap to use this path explicitly, or"
+    common::log ERROR "  - Mount the volume at /var/lib/harmony-ap instead."
+    exit 1
+  fi
+}

@@ -1,0 +1,105 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+
+readonly COMMON_STAGE="init-materialize"
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source /usr/lib/harmony-ap/lib/harmony-common || exit 1
+
+trap common::report_errexit ERR
+
+materialize_logback() {
+  if [[ -n "${HARMONY_LOGBACK_CONFIG_B64:-}" ]]; then
+    common::decode_base64_to_file "${HARMONY_LOGBACK_CONFIG_B64}" "${HARMONY_LOGBACK_CONFIG_PATH}"
+    common::log INFO "Logback from operator Base64, materialized at ${HARMONY_LOGBACK_CONFIG_PATH} (shipped /etc default not in use)"
+  elif [[ -f "${HARMONY_LOGBACK_CONFIG_PATH}" ]]; then
+    common::log DEBUG "Using existing Logback configuration at ${HARMONY_LOGBACK_CONFIG_PATH}"
+  else
+    common::die "Logback configuration not found at '${HARMONY_LOGBACK_CONFIG_PATH}'"
+  fi
+
+  common::log INFO "Logback configured at: ${HARMONY_LOGBACK_CONFIG_PATH}"
+}
+
+materialize_broker_config() {
+  [[ -n "${HARMONY_BROKER_CONFIG_PATH:-}" ]] || return 0
+
+  if [[ -n "${HARMONY_BROKER_CONFIG_B64:-}" ]]; then
+    common::decode_base64_to_file "${HARMONY_BROKER_CONFIG_B64}" "${HARMONY_BROKER_CONFIG_PATH}"
+    common::log INFO "ActiveMQ configuration from operator Base64, materialized at ${HARMONY_BROKER_CONFIG_PATH} (shipped /etc default not in use)"
+  elif [[ -f "${HARMONY_BROKER_CONFIG_PATH}" ]]; then
+    common::log DEBUG "Using existing ActiveMQ configuration at '${HARMONY_BROKER_CONFIG_PATH}'"
+  else
+    common::die "ActiveMQ configuration not found at '${HARMONY_BROKER_CONFIG_PATH}'"
+  fi
+}
+
+materialize_stores() {
+  common::materialize_store_payload "${HARMONY_TLS_KEYSTORE_B64:-}"   "${HARMONY_TLS_KEYSTORE_PATH}"   "TLS keystore"
+  common::materialize_store_payload "${HARMONY_TLS_TRUSTSTORE_B64:-}" "${HARMONY_TLS_TRUSTSTORE_PATH}" "TLS truststore"
+}
+
+materialize_pmode() {
+  [[ -n "${HARMONY_PMODE_CONFIG_B64:-}" ]] || return 0
+
+  common::decode_base64_to_file "${HARMONY_PMODE_CONFIG_B64}" "${HARMONY_PMODE_CONFIG_PATH}"
+  common::log INFO "PMode from operator Base64, materialized at ${HARMONY_PMODE_CONFIG_PATH}"
+}
+
+materialize_db_tls_ca() {
+  write_db_tls_ca_payload "${HARMONY_DB_TLS_CA_B64:-}" HARMONY_DB_TLS_CA_PATH "Database CA"
+  write_db_tls_ca_payload "${HARMONY_SCHEDULER_DB_TLS_CA_B64:-}" \
+    HARMONY_SCHEDULER_DB_TLS_CA_PATH "Scheduler database CA"
+}
+
+write_db_tls_ca_payload() {
+  local payload="$1" path_variable="$2" label="$3"
+
+  [[ -n "${payload}" ]] || return 0
+
+  common::decode_base64_to_file "${payload}" "${!path_variable}"
+  common::log INFO "${label} from operator Base64, materialized at ${!path_variable} (a file at the configured path not in use)"
+}
+
+materialize_broker_tls() {
+  materialize_broker_tls_ca
+  materialize_broker_jmx_tls_ca
+  materialize_broker_tls_keystore
+}
+
+materialize_broker_tls_ca() {
+  [[ -n "${HARMONY_BROKER_TLS_CA_B64:-}" ]] || return 0
+
+  common::decode_base64_to_file "${HARMONY_BROKER_TLS_CA_B64}" "${HARMONY_BROKER_TLS_CA_PATH}"
+  common::log INFO "Message broker CA from operator Base64, materialized at ${HARMONY_BROKER_TLS_CA_PATH} (a file at the configured path not in use)"
+}
+
+materialize_broker_jmx_tls_ca() {
+  [[ -n "${HARMONY_BROKER_JMX_TLS_CA_B64:-}" ]] || return 0
+
+  common::decode_base64_to_file "${HARMONY_BROKER_JMX_TLS_CA_B64}" "${HARMONY_BROKER_JMX_TLS_CA_PATH}"
+  common::log INFO "Message broker management CA from operator Base64, materialized at ${HARMONY_BROKER_JMX_TLS_CA_PATH} (a file at the configured path not in use)"
+}
+
+materialize_broker_tls_keystore() {
+  [[ -n "${HARMONY_BROKER_TLS_KEYSTORE_B64:-}" ]] || return 0
+
+  common::decode_base64_to_file "${HARMONY_BROKER_TLS_KEYSTORE_B64}" "${HARMONY_BROKER_TLS_KEYSTORE_PATH}"
+  common::log INFO "Message broker identity from operator Base64, materialized at ${HARMONY_BROKER_TLS_KEYSTORE_PATH} (a file at the configured path not in use)"
+}
+
+init_materialize() {
+  common::log DEBUG "Started"
+
+  materialize_logback
+  materialize_broker_config
+  materialize_pmode
+  materialize_stores
+  materialize_db_tls_ca
+  materialize_broker_tls
+
+  common::log DEBUG "Done"
+}
+
+init_materialize

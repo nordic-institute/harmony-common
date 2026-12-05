@@ -1,14 +1,55 @@
 #!/command/with-contenv bash
-set -euo pipefail
+# shellcheck shell=bash
+set -uo pipefail
 
-if [ "${HARMONY_MODE:-}" = "init" ]; then
-  exit 0
+# s6 finish protocol: $1 is the program exit code if it ended normally,
+# or 256 if it ended by a signal. $2 is the signal number in that case.
+readonly EXIT_CODE="${1:-0}"
+readonly SIGNAL="${2:-0}"
+
+log_outcome() {
+  harmony-log "$1" "${HARMONY_NODE_ID:-}" "svc-harmonyap" "$2" || true
+}
+
+# rc.init writes the exitcode file itself when the services fail to come up.
+settle_exit_code() {
+  local recorded
+  recorded="$(cat /run/s6-linux-init-container-results/exitcode 2>/dev/null)"
+  if [[ "$1" = "0" ]] && [[ "${recorded}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s' "${recorded}"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+stop_container() {
+  echo "$1" > /run/s6-linux-init-container-results/exitcode
+  exec /run/s6/basedir/bin/halt
+}
+
+if [[ "${EXIT_CODE}" = "0" ]] \
+   || [[ "${EXIT_CODE}" = "143" ]] \
+   || { [[ "${EXIT_CODE}" = "256" ]] && [[ "${SIGNAL}" = "15" ]]; }; then
+  container_exit_code="$(settle_exit_code 0)"
+  log_outcome INFO "Harmony Access Point shutdown completed (exit=${EXIT_CODE} signal=${SIGNAL}). The container stops with exit code ${container_exit_code}."
+  stop_container "${container_exit_code}"
 fi
 
-: "${SHUTDOWN_WAIT_TIME:=3}"
+if [[ "${EXIT_CODE}" = "137" ]] || { [[ "${EXIT_CODE}" = "256" ]] && [[ "${SIGNAL}" = "9" ]]; }; then
+  stop_advice=" Shutdown timing advice is unavailable."
+  # shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+  if source /usr/lib/harmony-ap/lib/harmony-common \
+     && stop_budget="$(common::duration_in s "${HARMONY_SHUTDOWN_TIMEOUT:-}")"; then
+    stop_budget=$(( stop_budget + 10 ))
+    stop_advice=" If this happened while stopping or restarting the container, allow at least ${stop_budget} seconds for the stop: 'docker stop --time ${stop_budget}', 'docker run --stop-timeout ${stop_budget}', 'stop_grace_period: ${stop_budget}s' in Compose, or 'terminationGracePeriodSeconds: ${stop_budget}' in Kubernetes."
+  fi
+  log_outcome WARN "Harmony Access Point was killed before it could shut down (exit=${EXIT_CODE} signal=${SIGNAL}). The container stops with exit code 137.${stop_advice} If it happened at any other moment, the process was killed by the system, for example by the out-of-memory killer: check the container's memory limit."
+  stop_container 137
+fi
 
-harmony-log DEBUG "$NODE_ID" "svc-harmonyap" "Delaying shutdown of Harmony Access Point for ${SHUTDOWN_WAIT_TIME} seconds"
-
-sleep "$SHUTDOWN_WAIT_TIME"
-
-harmony-log INFO "$NODE_ID" "svc-harmonyap" "Harmony Access Point shutdown completed"
+container_exit_code="${EXIT_CODE}"
+if [[ "${EXIT_CODE}" = "256" ]]; then
+  container_exit_code=$(( 128 + SIGNAL ))
+fi
+log_outcome WARN "Harmony Access Point stopped unexpectedly (exit=${EXIT_CODE} signal=${SIGNAL}). The messages above this line carry the cause. The container stops with exit code ${container_exit_code} and your container platform's restart policy decides what happens next."
+stop_container "${container_exit_code}"

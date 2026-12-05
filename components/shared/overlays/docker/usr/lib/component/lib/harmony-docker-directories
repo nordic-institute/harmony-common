@@ -1,0 +1,57 @@
+#!/bin/bash
+
+[[ -n "${LIB_DOCKER_DIRECTORIES_INCLUDED:-}" ]] && return
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "$(dirname "${BASH_SOURCE[0]}")/harmony-common" || return 1
+readonly LIB_DOCKER_DIRECTORIES_INCLUDED=1
+
+docker_directories::enclosing_mount_point() {
+  local path="$1"
+  while [[ "${path}" != "/" ]] && ! mountpoint -q "${path}"; do
+    path="$(dirname "${path}")"
+  done
+  printf '%s' "${path}"
+}
+
+docker_directories::prepare_service_directory() {
+  local dir="$1"
+  local uid gid
+  uid="$(id -u)"
+  gid="$(id -g)"
+
+  if [[ ! -e "${dir}" ]]; then
+    install -d -m 0750 "${dir}" || common::die "Cannot create the directory '${dir}'."
+    return 0
+  fi
+
+  local owner
+  owner="$(stat -c %u "${dir}")"
+  if mountpoint -q "${dir}"; then
+    if [[ "${owner}" != "${uid}" ]]; then
+      common::die "'${dir}' is a mount point owned by uid ${owner} and this container runs as uid ${uid}. A mount carries the ownership and mode of what it mounts, so this container cannot take it. For a host directory, give it to uid ${uid} on the host. For a named volume: docker run --rm --user root --entrypoint /usr/bin/chown -v <volume>:${dir} <image> -R ${uid}:${gid} '${dir}'"
+    fi
+    if [[ ! -w "${dir}" ]]; then
+      local mode
+      mode="$(stat -c %a "${dir}")"
+      common::die "'${dir}' is a mount point owned by uid ${uid} but not writable by it (mode ${mode}). A mount carries the mode of what it mounts. Make the host directory or the volume content writable by its owner and start the container again."
+    fi
+    return 0
+  fi
+
+  if [[ "${owner}" == "${uid}" ]]; then
+    install -d -m 0750 "${dir}" || common::die "Cannot set the mode of the directory '${dir}'."
+    return 0
+  fi
+
+  local mounts_inside
+  mounts_inside="$(awk -v prefix="${dir}/" 'index($5, prefix) == 1 { printf "%s ", $5 }' /proc/self/mountinfo)"
+  local suspect=""
+  [[ -z "${mounts_inside}" ]] || suspect=" The mounts inside it are: ${mounts_inside}."
+  local mount_target
+  mount_target="$(docker_directories::enclosing_mount_point "${dir}")"
+  if [[ "${mount_target}" == "/" ]]; then
+    common::die "'${dir}' is owned by uid ${owner} on the container's own layer and this container runs as uid ${uid} with no privilege to take it over. The container engine creates such a directory as root for a file mounted inside a directory the image does not ship.${suspect} No volume holds it: recreate the container with the file mounted inside a directory the image ships."
+  fi
+  common::die "'${dir}' is owned by uid ${owner} inside the container's own tree and this container runs as uid ${uid} with no privilege to take it over. The container engine creates such a directory as root when a file is mounted inside a directory the image does not ship, or when a volume was initialized before the image shipped it.${suspect} Give it to uid ${uid} from a root container on the volume that holds it, mounted at the same target: docker run --rm --user root --entrypoint /usr/bin/chown -v <volume>:${mount_target} <image> -R ${uid}:${gid} '${dir}'"
+}
