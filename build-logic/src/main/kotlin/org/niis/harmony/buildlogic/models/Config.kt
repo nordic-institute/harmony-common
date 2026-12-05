@@ -58,6 +58,7 @@ data class DockerTargetConfig(
   val trackBase: Provider<Boolean>,
   val pullPolicy: Provider<PullPolicy>,
   val provenanceEnabled: Provider<Boolean>,
+  val cacheEnabled: Provider<Boolean>,
   val baseImageDigests: Provider<Map<String, String?>>
 )
 

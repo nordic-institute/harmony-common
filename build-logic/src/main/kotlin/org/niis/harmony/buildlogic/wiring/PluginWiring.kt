@@ -7,6 +7,7 @@ import org.gradle.api.provider.Provider
 import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.BuildConfig
 import org.niis.harmony.buildlogic.models.ComponentConfig
+import org.niis.harmony.buildlogic.providers.BaseImageDigestsValueSource
 import org.niis.harmony.buildlogic.wiring.workflows.registerCleanWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerCompileWorkflow
 import org.niis.harmony.buildlogic.wiring.workflows.registerDebWorkflows
@@ -71,6 +72,14 @@ object PluginWiring {
 
     val dockerfileProvider = stagingTasks.docker.flatMap { it.stagingDir.file("Dockerfile") }
 
+    val sourceDockerfile = context.root.layout.projectDirectory
+      .file("components/${component.name}/packaging/docker/Dockerfile")
+    val baseImageDigestsProvider = context.root.providers.of(BaseImageDigestsValueSource::class.java) {
+      parameters.dockerExecutable.set(context.tools.docker)
+      parameters.dockerfile.set(sourceDockerfile)
+      parameters.execTimeoutSeconds.set(context.tools.execTimeoutSeconds)
+    }
+
     context.root.registerDockerWorkflowForTarget(
       nameForTask = component.name,
       target = component.docker,
@@ -83,13 +92,13 @@ object PluginWiring {
       contextDirProvider = stagingTasks.docker.flatMap { it.stagingDir },
       dockerfileProvider = dockerfileProvider,
       stagingFingerprintProvider = stagingTasks.docker.flatMap { it.stagingFingerprint },
+      baseImageDigestsProvider = baseImageDigestsProvider,
       cacheRestoreOnly = context.build.cache.restoreOnly
     )
 
     context.root.registerPrintDockerBaseDigestsTask(
       nameForTask = component.name,
-      tools = context.tools,
-      dockerfileProvider = dockerfileProvider
+      baseImageDigestsProvider = baseImageDigestsProvider
     )
 
     val debTasksByDistro = context.root.registerDebWorkflows(component, context, stagingTasks.debByDistro)

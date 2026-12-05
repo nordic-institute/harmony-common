@@ -10,7 +10,6 @@ import org.niis.harmony.buildlogic.internal.utils.BuildOutputPaths
 import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.DockerOutputMode
 import org.niis.harmony.buildlogic.models.DockerTargetConfig
-import org.niis.harmony.buildlogic.providers.BaseImageDigestsValueSource
 import org.niis.harmony.buildlogic.tasks.BuildDockerTask
 import org.niis.harmony.buildlogic.wiring.PluginWiring
 
@@ -26,6 +25,7 @@ internal fun Project.registerDockerWorkflowForTarget(
   contextDirProvider: Provider<Directory>,
   dockerfileProvider: Provider<RegularFile>,
   stagingFingerprintProvider: Provider<RegularFile>,
+  baseImageDigestsProvider: Provider<Map<String, String?>>,
   cacheRestoreOnly: Provider<Boolean>
 ): TaskProvider<BuildDockerTask> {
   val taskName = "buildDocker${nameForTask.toTaskName()}"
@@ -44,6 +44,14 @@ internal fun Project.registerDockerWorkflowForTarget(
     this.outputMode.set(target.outputMode)
     this.pullPolicy.set(target.pullPolicy)
     this.provenanceEnabled.set(target.provenanceEnabled)
+    this.cacheEnabled.set(target.cacheEnabled)
+
+    val cacheEnabled = this.cacheEnabled
+    val outputMode = this.outputMode
+    outputs.upToDateWhen { cacheEnabled.get() && outputMode.get() != DockerOutputMode.LOAD }
+    outputs.doNotCacheIf("harmony.docker.cache=false or harmony.docker.outputMode=load") {
+      !cacheEnabled.get() || outputMode.get() == DockerOutputMode.LOAD
+    }
 
     this.sourceDateEpoch.set(epoch)
     this.version.set(version)
@@ -55,11 +63,8 @@ internal fun Project.registerDockerWorkflowForTarget(
     this.cacheRestoreOnly.set(cacheRestoreOnly)
 
     val rawBaseImageDigests = target.baseImageDigests.orElse(
-      providers.of(BaseImageDigestsValueSource::class.java) {
-        parameters.dockerExecutable.set(tools.docker)
-        parameters.dockerfile.set(dockerfileProvider)
-        parameters.enabled.set(target.trackBase)
-        parameters.execTimeoutSeconds.set(tools.execTimeoutSeconds)
+      target.trackBase.flatMap { tracked ->
+        if (tracked) baseImageDigestsProvider else providers.provider { emptyMap<String, String?>() }
       }
     )
 
@@ -78,7 +83,7 @@ internal fun Project.registerDockerWorkflowForTarget(
         DockerOutputMode.TAR -> this.tarOutput.set(BuildOutputPaths.dockerOutputTar(project, nameForTask, version))
         DockerOutputMode.OCI_DIR -> this.ociDirOutput.set(BuildOutputPaths.dockerOutputOciDir(project, nameForTask, version))
         DockerOutputMode.OCI_TAR -> this.ociTarOutput.set(BuildOutputPaths.dockerOutputOciTar(project, nameForTask, version))
-        else -> { /* LOAD and PUSH don't produce file outputs */ }
+        DockerOutputMode.LOAD -> { /* the image is loaded into the daemon, no file output */ }
       }
     }.get()
   }
@@ -86,8 +91,7 @@ internal fun Project.registerDockerWorkflowForTarget(
 
 internal fun Project.registerPrintDockerBaseDigestsTask(
   nameForTask: String,
-  tools: PluginWiring.ToolProviders,
-  dockerfileProvider: Provider<RegularFile>
+  baseImageDigestsProvider: Provider<Map<String, String?>>
 ) {
   val taskName = "printDockerBaseDigests${nameForTask.toTaskName()}"
   tasks.register(taskName) {
@@ -95,14 +99,7 @@ internal fun Project.registerPrintDockerBaseDigestsTask(
     description = "Prints Docker base image digests for '$nameForTask' (for security monitoring) as JSON."
 
     doLast {
-      val digests = providers.of(BaseImageDigestsValueSource::class.java) {
-        parameters.dockerExecutable.set(tools.docker)
-        parameters.dockerfile.set(dockerfileProvider)
-        parameters.enabled.set(true)
-        parameters.execTimeoutSeconds.set(tools.execTimeoutSeconds)
-      }.get()
-
-      println(Mappers.json.writeValueAsString(digests))
+      println(Mappers.json.writeValueAsString(baseImageDigestsProvider.get()))
     }
   }
 }

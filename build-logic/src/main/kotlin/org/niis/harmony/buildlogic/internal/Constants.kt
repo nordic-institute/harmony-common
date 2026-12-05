@@ -30,6 +30,7 @@ internal object Constants {
     const val DEFAULT_DOCKER_TRACK_BASE_ENABLED: Boolean = true
     const val DEFAULT_DOCKER_PULL_POLICY: String = "if-not-present"
     const val DEFAULT_DOCKER_PROVENANCE_ENABLED: Boolean = false
+    const val DEFAULT_DOCKER_CACHE_ENABLED: Boolean = true
   }
 
   object MavenBuild {
