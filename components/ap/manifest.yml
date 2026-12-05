@@ -14,8 +14,8 @@ inputs:
     into: .
     routes:
       - include:
-          - "bin/*.sh"
-          - "bin/*.jar"
+          - "bin/bootstrap.jar"
+          - "bin/tomcat-juli.jar"
         into: /usr/lib/harmony-ap/tomcat/bin
       - include:
           - "lib/**"
@@ -30,13 +30,12 @@ inputs:
     do: unpack
     include:
       - "liquibase"
+      - "LICENSE.txt"
       - "internal/lib/commons-collections4.jar"
       - "internal/lib/commons-io.jar"
       - "internal/lib/commons-lang3.jar"
       - "internal/lib/commons-text.jar"
-      - "internal/lib/h2.jar"
       - "internal/lib/liquibase-core.jar"
-      - "internal/lib/opencsv.jar"
       - "internal/lib/picocli.jar"
       - "internal/lib/snakeyaml.jar"
     into: /usr/lib/harmony-ap/liquibase
@@ -48,6 +47,24 @@ inputs:
   - from: vendor:mariadbj
     do: copy
     into: /usr/lib/harmony-ap/tomcat/lib/mariadb-java-client.jar
+
+  # Database trust provider
+  - from: artifact:db-trust
+    do: copy
+    into: /usr/lib/harmony-ap/tomcat/lib/harmony-db-trust.jar
+  - from: artifact:db-trust
+    do: copy
+    into: /usr/lib/harmony-ap/liquibase/ext/harmony-db-trust.jar
+
+  # TLS store and key passwords read from the environment after XML parse
+  - from: artifact:tomcat-passwords
+    do: copy
+    into: /usr/lib/harmony-ap/tomcat/lib/harmony-tomcat-passwords.jar
+
+  # TSID migration (Liquibase extension)
+  - from: artifact:db-tsid
+    do: copy
+    into: /usr/lib/harmony-ap/liquibase/ext/harmony-tsid-migration.jar
 
   # s6-overlay
   - from: vendor:s6overlay:noarch
@@ -74,7 +91,13 @@ inputs:
     do: copy
     into: /usr/share/harmony-ap/plugins/lib/ws-plugin.jar
 
-  # Shared libraries
+  # Database changelog tree, built by the component as its own artifact
+  - from: artifact:db
+    do: unpack
+    strip: 1
+    into: /usr/lib/harmony-ap/db
+
+  # Shared overlays
   - from: project:components/shared/overlays/common
     do: copy
     into: /
@@ -82,6 +105,10 @@ inputs:
     do: copy
     into: /
     when: { scopes: [deb] }
+  - from: project:components/shared/overlays/docker
+    do: copy
+    into: /
+    when: { scopes: [docker] }
 
   # Overlays
   - from: project:components/ap/overlays/common
