@@ -1,12 +1,18 @@
 [versions]
-jackson = "3.0.2"
-commons-compress = "1.28.0"
-commons-codec = "1.20.0"
-mockk = "1.14.6"
+jackson = "3.1.1"
+commons-codec = "1.21.0"
+mockk = "1.14.9"
+bats-core = "1.14.0"
+bats-support = "0.3.0"
+bats-assert = "2.2.4"
+bats-file = "0.4.0"
 
 [libraries]
 jackson-dataformat-yaml = { module = "tools.jackson.dataformat:jackson-dataformat-yaml", version.ref = "jackson" }
 jackson-module-kotlin   = { module = "tools.jackson.module:jackson-module-kotlin",       version.ref = "jackson" }
-commons-compress        = { module = "org.apache.commons:commons-compress",              version.ref = "commons-compress" }
 commons-codec           = { module = "commons-codec:commons-codec",                      version.ref = "commons-codec" }
 mockk                   = { module = "io.mockk:mockk",                                   version.ref = "mockk" }
+bats-core               = { module = "bats-core:bats-core",                              version.ref = "bats-core" }
+bats-support            = { module = "bats-core:bats-support",                           version.ref = "bats-support" }
+bats-assert             = { module = "bats-core:bats-assert",                            version.ref = "bats-assert" }
+bats-file               = { module = "bats-core:bats-file",                              version.ref = "bats-file" }
