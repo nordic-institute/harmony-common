@@ -1,0 +1,55 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+
+readonly COMMON_STAGE="config-structure"
+
+# shellcheck source=components/shared/overlays/docker/usr/lib/component/lib/harmony-docker-directories
+source /usr/lib/harmony-smp/lib/harmony-docker-directories || exit 1
+
+trap common::report_errexit ERR
+
+verify_permissions() {
+  [[ -r "${HARMONY_HOME_DIR}" ]] || common::log WARN "HARMONY_HOME_DIR='${HARMONY_HOME_DIR}' is not readable"
+  [[ -w "${HARMONY_DATA_DIR}" ]] || common::log WARN "HARMONY_DATA_DIR='${HARMONY_DATA_DIR}' is not writable"
+}
+
+create_required_directories() {
+  local directories=(
+    "${HARMONY_RUNTIME_DIR}"
+    "${HARMONY_DATA_DIR}/tomcat"
+    "${HARMONY_SECURITY_DIR}"
+    "${HARMONY_SECURITY_DIR}/certs"
+    "${HARMONY_SECURITY_DIR}/credentials"
+    "${HARMONY_LOCALE_DIR}"
+    "${HARMONY_SERVER_WORK_DIR}"
+    "${HARMONY_SERVER_TEMP_DIR}"
+    "${HARMONY_SERVER_ACCESS_LOG_DIR}"
+  )
+
+  local dir
+  for dir in "${directories[@]}"; do
+    docker_directories::prepare_service_directory "${dir}"
+  done
+}
+
+create_required_symlinks() {
+  local tomcat_conf_link="${HARMONY_DATA_DIR}/tomcat/conf"
+
+  if [[ ! -e "${tomcat_conf_link}" ]]; then
+    ln -sfT "${HARMONY_CONFIG_DIR}/tomcat" "${tomcat_conf_link}"
+    common::log DEBUG "Created symlink: ${tomcat_conf_link} to ${HARMONY_CONFIG_DIR}/tomcat"
+  fi
+}
+
+config_structure() {
+  common::log DEBUG "Started"
+
+  verify_permissions
+  create_required_directories
+  create_required_symlinks
+
+  common::log DEBUG "Done"
+}
+
+config_structure

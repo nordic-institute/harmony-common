@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<configuration>
+    <property name="consolePattern" value="%d{ISO8601} [%X{smp_user}] [%X{smp_session_id}] [%X{smp_request_id}] [%thread] %5p %c{1}:%L - %m%n" scope="global"/>
+
+    <appender name="stdout" class="ch.qos.logback.core.ConsoleAppender">
+        <Target>System.out</Target>
+        <encoder>
+            <pattern>${consolePattern}</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="eu.europa.ec.edelivery" level="${HARMONY_LOG_LEVEL:-INFO}" />
+    <logger name="eu.europa.ec.smp" level="${HARMONY_LOG_LEVEL:-INFO}" />
+    <logger name="eu.europa.ec.springboot.smp" level="${HARMONY_LOG_LEVEL:-INFO}" />
+    <logger name="org.springframework.security.cas" level="INFO" />
+
+    <root level="WARN">
+        <appender-ref ref="stdout"/>
+    </root>
+</configuration>
