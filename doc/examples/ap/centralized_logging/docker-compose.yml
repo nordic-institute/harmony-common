@@ -110,25 +110,28 @@ services:
     restart: unless-stopped
 
   harmony-ap:
-    image: niis/harmony-ap:2.6.0
+    image: niis/harmony-ap:3.0.0
     depends_on:
       logstash:
         condition: service_healthy
     ports:
       - "8443:8443"
     environment:
-      - DB_HOST=harmony-db
-      - DB_SCHEMA=harmony_ap
-      - DB_PASSWORD=dbpassword
-      - ADMIN_PASSWORD=changeme
-      - USE_DYNAMIC_DISCOVERY=false
-      - PARTY_NAME=org1_gw
-      - SERVER_FQDN=harmony-ap
-      - LOGBACK_CONFIG_PATH=/srv/harmony-ap/logback.xml
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_SCHEMA=harmony_ap
+      - HARMONY_DB_PASSWORD=dbpassword
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_DISCOVERY_ENABLED=false
+      - HARMONY_IDENTITY_KEY_ALIAS=org1_gw
+      - HARMONY_TLS_FQDN=harmony-ap
+      - HARMONY_LOGBACK_CONFIG_PATH=/srv/harmony-ap/logback.xml
     volumes:
-      - ap-data:/var/opt/harmony-ap
+      - ap-data:/var/lib/harmony-ap
       - ./logback.xml:/srv/harmony-ap/logback.xml:ro
     restart: unless-stopped
+    stop_grace_period: 130s
     # Alternatively, you can use GELF logging with Logstash
     #logging:
     #  driver: gelf

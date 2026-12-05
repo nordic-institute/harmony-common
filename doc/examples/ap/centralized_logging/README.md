@@ -45,8 +45,6 @@ This example environment is compatible with any operating system that supports D
 In the `.env` file, configure the ELK stack version and credentials:
 
 ```
-ELK_VERSION=9.1.0
-
 ELASTIC_PASSWORD=elasticchangeme
 KIBANA_SYSTEM_PASSWORD=kibanasystemchangeme
 LOGSTASH_WRITER_PASSWORD=logstashwriterchangeme
@@ -86,7 +84,7 @@ Docker Compose will create and start:
   - Username: `harmony`
   - Password: `changeme`
 
-Logs will be available in Kibana under the Observability > Logs > Explorer section. This is the direct link: http://localhost:5601/app/observability-logs-explorer.
+Logs will be available in Kibana through the Discover app. This is the direct link: http://localhost:5601/app/discover.
 
 ## Tear Down
 
@@ -96,4 +94,4 @@ To stop and remove all containers, networks, and volumes created by the `docker 
 docker compose -p ap-centralized-logging down -v
 ```
 
-Using the `-v` flag will **also remove any named or anonymous volumes**, which means all persistent data will be deleted. The next time you run docker compose up, the environment will start from scratch — as if it’s a fresh setup. If you want to preserve volume data (e.g., for databases or other services that store state), omit the `-v` flag.
+Using the `-v` flag will **also remove any named or anonymous volumes**, which means all persistent data will be deleted. The next time you run docker compose up, the environment will start from scratch, as if it’s a fresh setup. If you want to preserve volume data (e.g., for databases or other services that store state), omit the `-v` flag.

@@ -10,10 +10,12 @@ This environment demonstrates how to:
 
 1. Generate self-signed TLS certificates and a PKCS#12 keystore for secure communication.
 2. Run two instances of the Harmony-AP service in clustered mode.
-3. Connect the service cluster to a MySQL database and a cluster of two ActiveMQ brokers.
+3. Connect the service cluster to a MySQL database and an ActiveMQ broker.
 4. Use Nginx as a reverse proxy, providing both stateless and sticky-session routing.
 
 All components are orchestrated using Docker Compose.
+
+Each node keeps its own data volume, and both nodes mount the same security volume. That security volume and the database hold the state the cluster shares, so they are backed up together and restored together.
 
 ## Prerequisites
 
@@ -21,7 +23,7 @@ All components are orchestrated using Docker Compose.
 - Bash shell
 - OpenSSL
 
-This example environment is compatible the following operating systems:
+This example environment is compatible with the following operating systems:
 
 - Linux
 - macOS
@@ -61,8 +63,10 @@ Docker Compose will create and start:
   - Routes `/services/wsplugin`, `/services/msh` calls to the stateless upstream
   - Routes admin UI traffic with session stickiness to the sticky upstream for in-memory session affinity
 - `harmony-ap-luke` & `harmony-ap-leia` (clustered Harmony AP instances)
-- `harmony-broker-gandalf` & `harmony-broker-frodo` (clustered ActiveMQ brokers)
+- ActiveMQ broker
 - MySQL database
+
+Both nodes can be started at the same time. They coordinate their first start between themselves, so the database schema and the shared security material are each created once, and they leave an empty coordination file, `.harmony-generate.lease`, in the shared security directory, which is not a secret and must not be removed while a node runs.
 
 ## Accessing the Services
 
@@ -78,4 +82,4 @@ To stop and remove all containers, networks, and volumes created by the `docker 
 docker compose down -v
 ```
 
-Using the `-v` flag will **also remove any named or anonymous volumes**, which means all persistent data will be deleted. The next time you run docker compose up, the environment will start from scratch — as if it’s a fresh setup. If you want to preserve volume data (e.g., for databases or other services that store state), omit the `-v` flag.
+Using the `-v` flag will **also remove any named or anonymous volumes**, which means all persistent data will be deleted. The next time you run docker compose up, the environment will start from scratch, as if it’s a fresh setup. If you want to preserve volume data (e.g., for databases or other services that store state), omit the `-v` flag.

@@ -11,50 +11,58 @@ services:
       - './certs:/etc/nginx/certs:ro'
 
   harmony-ap-luke:
-    image: niis/harmony-ap:2.6.0
+    image: niis/harmony-ap:3.0.0
     depends_on:
       - harmony-db
       - harmony-broker-gandalf
       - harmony-broker-frodo
     environment:
-      - DB_HOST=harmony-db
-      - DB_PASSWORD=changeme
-      - ADMIN_PASSWORD=changeme
-      - PARTY_NAME=harmony-ap
-      - TLS_KEYSTORE_B64=${TLS_KEYSTORE_B64}
-      - TLS_KEYSTORE_PASSWORD=changeme
-      - DEPLOYMENT_CLUSTERED=true
-      - CLUSTER_SECRET_KEY=changeme
-      - ACTIVEMQ_BROKER_HOST=harmony-broker-gandalf,harmony-broker-frodo
-      - ACTIVEMQ_BROKER_NAME=gandalf,frodo
-      - ACTIVEMQ_USERNAME=admin
-      - ACTIVEMQ_PASSWORD=changeme
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_IDENTITY_KEY_ALIAS=harmony-ap
+      - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
+      - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
+      - HARMONY_CLUSTER_ENABLED=true
+      - HARMONY_NODE_ID=luke
+      - HARMONY_BROKER_HOST=harmony-broker-gandalf,harmony-broker-frodo
+      - HARMONY_BROKER_NAME=gandalf,frodo
+      - HARMONY_BROKER_USER=admin
+      - HARMONY_BROKER_PASSWORD=changeme
     restart: unless-stopped
     volumes:
-      - harmony-ap-data:/var/opt/harmony-ap
+      - harmony-ap-security:/var/lib/harmony-ap/security
+      - harmony-ap-luke-data:/var/lib/harmony-ap
+    stop_grace_period: 130s
 
   harmony-ap-leia:
-    image: niis/harmony-ap:2.6.0
+    image: niis/harmony-ap:3.0.0
     depends_on:
       - harmony-db
       - harmony-broker-gandalf
       - harmony-broker-frodo
     environment:
-      - DB_HOST=harmony-db
-      - DB_PASSWORD=changeme
-      - ADMIN_PASSWORD=changeme
-      - PARTY_NAME=harmony-ap
-      - TLS_KEYSTORE_B64=${TLS_KEYSTORE_B64}
-      - TLS_KEYSTORE_PASSWORD=changeme
-      - DEPLOYMENT_CLUSTERED=true
-      - CLUSTER_SECRET_KEY=changeme
-      - ACTIVEMQ_BROKER_HOST=harmony-broker-gandalf,harmony-broker-frodo
-      - ACTIVEMQ_BROKER_NAME=gandalf,frodo
-      - ACTIVEMQ_USERNAME=admin
-      - ACTIVEMQ_PASSWORD=changeme
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_IDENTITY_KEY_ALIAS=harmony-ap
+      - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
+      - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
+      - HARMONY_CLUSTER_ENABLED=true
+      - HARMONY_NODE_ID=leia
+      - HARMONY_BROKER_HOST=harmony-broker-gandalf,harmony-broker-frodo
+      - HARMONY_BROKER_NAME=gandalf,frodo
+      - HARMONY_BROKER_USER=admin
+      - HARMONY_BROKER_PASSWORD=changeme
     restart: unless-stopped
     volumes:
-      - harmony-ap-data:/var/opt/harmony-ap
+      - harmony-ap-security:/var/lib/harmony-ap/security
+      - harmony-ap-leia-data:/var/lib/harmony-ap
+    stop_grace_period: 130s
 
   harmony-broker-gandalf:
     image: apache/activemq-classic:5.18.7
@@ -101,6 +109,8 @@ services:
       - harmony-db-data:/var/lib/mysql
 
 volumes:
-  harmony-ap-data:
+  harmony-ap-security:
+  harmony-ap-luke-data:
+  harmony-ap-leia-data:
   harmony-db-data:
   harmony-jms-data:

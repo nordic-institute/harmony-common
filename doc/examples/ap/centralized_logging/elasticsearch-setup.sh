@@ -1,13 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
-if [ ! -f config/certs/ca.zip ]; then
+if [[ ! -f config/certs/ca.zip ]]; then
   echo "Creating CA"
   bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip
   unzip config/certs/ca.zip -d config/certs
 fi
 
-if [ ! -f config/certs/certs.zip ]; then
+if [[ ! -f config/certs/certs.zip ]]; then
   echo "Creating certs"
   cat > config/certs/instances.yml <<EOF
 instances:
@@ -41,14 +41,14 @@ done
 
 echo "Setting kibana_system password"
 curl -s -X POST https://elasticsearch-node:9200/_security/user/kibana_system/_password \
-  -u elastic:${ELASTIC_PASSWORD} \
+  -u "elastic:${ELASTIC_PASSWORD}" \
   --cacert config/certs/ca/ca.crt \
   -H "Content-Type: application/json" \
   -d "{\"password\":\"${KIBANA_SYSTEM_PASSWORD}\"}"
 
 echo "Creating logstash_writer role"
 curl -s -X PUT https://elasticsearch-node:9200/_security/role/logstash_writer \
-  -u elastic:${ELASTIC_PASSWORD} \
+  -u "elastic:${ELASTIC_PASSWORD}" \
   --cacert config/certs/ca/ca.crt \
   -H "Content-Type: application/json" \
   -d '{
@@ -63,13 +63,13 @@ curl -s -X PUT https://elasticsearch-node:9200/_security/role/logstash_writer \
 
 echo "Create logstash_writer user"
 curl -s -X POST https://elasticsearch-node:9200/_security/user/logstash_writer \
-  -u elastic:${ELASTIC_PASSWORD} \
+  -u "elastic:${ELASTIC_PASSWORD}" \
   --cacert config/certs/ca/ca.crt \
   -H "Content-Type: application/json" \
-  -d '{
-    "password":"'$LOGSTASH_WRITER_PASSWORD'",
-    "roles": ["logstash_writer"],
-    "full_name": "Logstash Writer Service"
-  }'
+  -d "{
+    \"password\":\"${LOGSTASH_WRITER_PASSWORD}\",
+    \"roles\": [\"logstash_writer\"],
+    \"full_name\": \"Logstash Writer Service\"
+  }"
 
 echo "Passwords set and permissions configured."
