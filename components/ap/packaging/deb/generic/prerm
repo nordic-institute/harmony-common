@@ -2,6 +2,8 @@
 
 set -euo pipefail
 
+#DEBHELPER#
+
 case "${1:-}" in
   remove)
     systemctl stop harmony-ap 2>/dev/null || true

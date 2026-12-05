@@ -1,4 +1,4 @@
-harmony-smp (2.3.0-0) stable; urgency=medium
+harmony-smp (3.0.0-0) stable; urgency=medium
 
   * New upstream release DomiSMP 5.2.0
   * Reorganize file layout to follow Debian FHS:

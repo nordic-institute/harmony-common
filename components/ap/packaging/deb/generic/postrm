@@ -5,6 +5,7 @@ trap 'db_stop 2>/dev/null || true' EXIT
 
 # Source confmodule before `set -u`. debconf in Jammy is not nounset-safe
 # https://salsa.debian.org/pkg-debconf/debconf/-/merge_requests/12
+# shellcheck disable=SC1091 # dpkg's debconf confmodule exists only on the target host, no repo copy to follow
 . /usr/share/debconf/confmodule
 
 set -u
@@ -17,7 +18,6 @@ case "${1:-}" in
     rm -rf /etc/harmony-ap /etc/systemd/system/harmony-ap.service.d
     rm -rf /var/lib/harmony-ap /var/log/harmony-ap
     rm -rf /usr/local/lib/harmony-ap
-    rm -rf /var/opt/harmony-ap
     systemctl daemon-reload 2>/dev/null || true
     ;;
 
@@ -26,11 +26,10 @@ case "${1:-}" in
     ;;
 
   abort-install)
+    # A failed reinstall from config-files state also fires abort-install,
+    # where /var/lib still holds the previous installation's security material.
     systemctl stop harmony-ap 2>/dev/null || true
     systemctl disable harmony-ap 2>/dev/null || true
-    rm -rf /etc/systemd/system/harmony-ap.service.d
-    rm -rf /var/lib/harmony-ap
-    rm -rf /usr/local/lib/harmony-ap
     systemctl daemon-reload 2>/dev/null || true
     ;;
 

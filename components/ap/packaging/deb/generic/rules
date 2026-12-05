@@ -5,8 +5,9 @@ export DH_VERBOSE
 
 export STAGING_DIR
 
+# Compat 13 does not run dh_installsysusers on its own (compat 14 does).
 %:
-	dh $@
+	dh $@ --with installsysusers
 
 override_dh_install:
 	dh_install --sourcedir=$(STAGING_DIR)
