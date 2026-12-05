@@ -1,92 +1,85 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
 <spring:beans
-        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-        xmlns:spring="http://www.springframework.org/schema/beans"
-        xmlns:context="http://www.springframework.org/schema/context"
-        xmlns="http://activemq.apache.org/schema/core"
-        xsi:schemaLocation="http://www.springframework.org/schema/beans http://www.springframework.org/schema/beans/spring-beans.xsd
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:spring="http://www.springframework.org/schema/beans"
+  xmlns:context="http://www.springframework.org/schema/context"
+  xmlns="http://activemq.apache.org/schema/core"
+  xsi:schemaLocation="http://www.springframework.org/schema/beans http://www.springframework.org/schema/beans/spring-beans.xsd
   http://activemq.apache.org/schema/core http://activemq.apache.org/schema/core/activemq-core.xsd http://www.springframework.org/schema/context http://www.springframework.org/schema/context/spring-context.xsd">
 
     <context:property-placeholder system-properties-mode="ENVIRONMENT" ignore-resource-not-found="false" ignore-unresolvable="false"/>
 
-    <broker useJmx="${activeMQ.jmx.active}" brokerName="${activeMQ.brokerName}" persistent="${activeMQ.persistent}" schedulerSupport="true" dataDirectory="${domibus.work.location:${domibus.config.location}}/work/activemq_data" tmpDataDirectory="${domibus.work.location:${domibus.config.location}}/temp">
+    <harmony:HarmonyEmbeddedBrokerService xmlns:harmony="java://eu.domibus.jms.activemq" accounts="#harmonyBrokerAccounts" jmsAuthentication="HARMONY" jmxAuthentication="HARMONY" useJmx="${HARMONY_BROKER_JMX_ENABLED}" brokerName="${HARMONY_BROKER_NAME}" persistent="${HARMONY_BROKER_PERSISTENT}" schedulerSupport="true" useShutdownHook="false" dataDirectory="${HARMONY_BROKER_WORK_DIR}/work/activemq_data" tmpDataDirectory="${HARMONY_BROKER_WORK_DIR}/temp">
         <managementContext>
-            <managementContext createConnector="true" connectorPort="${activeMQ.connectorPort}"/>
+            <managementContext createConnector="true" connectorPort="${HARMONY_BROKER_JMX_PORT}"/>
         </managementContext>
         <transportConnectors>
-            <transportConnector uri="${activeMQ.transportConnector.uri}" disableAsyncDispatch="true"/>
+            <transportConnector uri="${HARMONY_BROKER_URL}" disableAsyncDispatch="true"/>
         </transportConnectors>
         <persistenceAdapter>
-            <kahaDB directory="${domibus.work.location:${domibus.config.location}}/work/kahadb" />
+            <kahaDB directory="${HARMONY_BROKER_WORK_DIR}/work/kahadb" />
         </persistenceAdapter>
         <systemUsage>
             <systemUsage>
                 <memoryUsage>
-                    <memoryUsage limit="64 mb" />
+                    <memoryUsage limit="${HARMONY_BROKER_MEMORY_LIMIT}" />
                 </memoryUsage>
                 <storeUsage>
-                    <storeUsage limit="512 mb" />
+                    <storeUsage limit="${HARMONY_BROKER_STORE_LIMIT}" />
                 </storeUsage>
                 <tempUsage>
-                    <tempUsage limit="128 mb" />
+                    <tempUsage limit="${HARMONY_BROKER_TEMP_LIMIT}" />
                 </tempUsage>
             </systemUsage>
         </systemUsage>
         <destinations>
             <queue id="sendMessageQueue"
-                   physicalName="domibus.internal.dispatch.queue"/>
+              physicalName="domibus.internal.dispatch.queue"/>
             <queue id="sendLargeMessageQueue"
-                   physicalName="domibus.internal.largeMessage.queue"/>
+              physicalName="domibus.internal.largeMessage.queue"/>
             <queue id="splitAndJoinQueue"
-                   physicalName="domibus.internal.splitAndJoin.queue"/>
+              physicalName="domibus.internal.splitAndJoin.queue"/>
             <queue id="pullMessageQueue"
-                   physicalName="domibus.internal.pull.queue"/>
+              physicalName="domibus.internal.pull.queue"/>
             <queue id="retentionMessageQueue"
-                   physicalName="domibus.internal.retentionMessage.queue"/>
+              physicalName="domibus.internal.retentionMessage.queue"/>
             <queue id="sendPullReceiptQueue"
-                   physicalName="domibus.internal.pull.receipt.queue"/>
+              physicalName="domibus.internal.pull.receipt.queue"/>
             <queue id="alertMessageQueue"
-                   physicalName="domibus.internal.alert.queue"/>
+              physicalName="domibus.internal.alert.queue"/>
             <queue id="eArchiveQueue"
-                   physicalName="domibus.internal.earchive.queue"/>
+              physicalName="domibus.internal.earchive.queue"/>
             <queue id="eArchiveNotificationQueue"
-                   physicalName="domibus.internal.earchive.notification.queue"/>
+              physicalName="domibus.internal.earchive.notification.queue"/>
             <queue id="eArchiveNotificationDLQ"
-                   physicalName="domibus.internal.earchive.notification.dlq"/>
+              physicalName="domibus.internal.earchive.notification.dlq"/>
 
-            <!--queue id="notifyBackendQueue"
-                   physicalName="domibus.internal.notification.queue"/-->
-            <!-- If no backend with matching policy found notifcations are sent to this queue -->
             <queue id="unknownReceiverQueue"
-                   physicalName="domibus.internal.notification.unknown"/>
+              physicalName="domibus.internal.notification.unknown"/>
 
-            <!-- Backend plugin notification queues -->
             <queue id="webserviceBackendNotificationQueue"
-                   physicalName="domibus.notification.webservice"/>
+              physicalName="domibus.notification.webservice"/>
             <queue id="jmsBackendNotificationQueue"
-                   physicalName="domibus.notification.jms"/>
+              physicalName="domibus.notification.jms"/>
             <queue id="filesystemBackendNotificationQueue"
-                   physicalName="domibus.notification.filesystem"/>
+              physicalName="domibus.notification.filesystem"/>
 
-            <queue id="notifyAdapterKerkoviQueue"
-                   physicalName="domibus.notification.kerkovi"/>
+            <queue id="notifyAdapterSutControllerQueue"
+              physicalName="domibus.notification.sutController"/>
 
-            <!-- FSPlugin queues -->
             <queue id="fsPluginSendQueue"
-                   physicalName="${fsplugin.send.queue:domibus.fsplugin.send.queue}"/>
+              physicalName="${fsplugin.send.queue:domibus.fsplugin.send.queue}"/>
 
-            <!-- WSPlugin queues -->
             <queue id="wsPluginSendQueue"
-                   physicalName="${wsplugin.send.queue:domibus.wsplugin.send.queue}"/>
+              physicalName="${wsplugin.send.queue:domibus.wsplugin.send.queue}"/>
 
-            <!-- Internal queues of JMS backend plugin -->
             <queue id="jmsPluginToBackendQueue"
-                   physicalName="domibus.backend.jms.replyQueue"/>
+              physicalName="domibus.backend.jms.replyQueue"/>
             <queue id="businessMessageOutQueue"
-                   physicalName="domibus.backend.jms.outQueue"/>
+              physicalName="domibus.backend.jms.outQueue"/>
             <queue id="businessMessageInQueue"
-                   physicalName="domibus.backend.jms.inQueue"/>
+              physicalName="domibus.backend.jms.inQueue"/>
             <queue id="errorNotifyConsumerQueue" physicalName="domibus.backend.jms.errorNotifyConsumer" />
             <queue id="errorNotifyProducerQueue" physicalName="domibus.backend.jms.errorNotifyProducer" />
             <queue id="domibusDLQ" physicalName="domibus.DLQ" />
@@ -125,11 +118,6 @@
         </destinationPolicy>
 
         <plugins>
-            <simpleAuthenticationPlugin anonymousAccessAllowed="false">
-                <users>
-                    <authenticationUser username="${activeMQ.username}" password="${activeMQ.password}" groups="users"/>
-                </users>
-            </simpleAuthenticationPlugin>
             <authorizationPlugin>
                 <map>
                     <authorizationMap>
@@ -143,11 +131,10 @@
                 </map>
             </authorizationPlugin>
             <redeliveryPlugin fallbackToDeadLetter="true"
-                              sendToDlqIfMaxRetriesExceeded="true">
+              sendToDlqIfMaxRetriesExceeded="true">
                 <redeliveryPolicyMap>
                     <redeliveryPolicyMap>
                         <defaultEntry>
-                            <!-- default policy-->
                             <redeliveryPolicy maximumRedeliveries="10" redeliveryDelay="300000"/>
                         </defaultEntry>
                         <redeliveryPolicyEntries>
@@ -170,6 +157,6 @@
 
             <discardingDLQBrokerPlugin dropAll="false" dropOnly="domibus.internal.earchive.notification.dlq domibus.internal.dispatch.queue domibus.internal.pull.queue domibus.internal.alert.queue domibus.internal.earchive.queue domibus.internal.largeMessage.queue domibus.internal.retentionMessage.queue ${fsplugin.send.queue:domibus.fsplugin.send.queue} ${wsplugin.send.queue:domibus.wsplugin.send.queue}" reportInterval="10000"/>
         </plugins>
-    </broker>
+    </harmony:HarmonyEmbeddedBrokerService>
 
 </spring:beans>
