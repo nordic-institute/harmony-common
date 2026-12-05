@@ -8,12 +8,13 @@ import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.ComponentConfig
 import org.niis.harmony.buildlogic.tasks.CompileMavenComponentTask
 
-private val EXCLUDED_GENERATED_DIRS = listOf(
+internal val MAVEN_EXCLUDED_DIRECTORIES: List<String> = listOf(
   "**/target/**",
   "**/node/**",
   "**/node_modules/**",
   "**/dist/**",
-  "**/src/main/resources/META-INF/resources/**"
+  "**/src/main/resources/META-INF/resources/**",
+  "**/Domibus-MSH-soapui-tests/**"
 )
 
 private val EXCLUDED_METADATA = listOf(
@@ -58,7 +59,7 @@ internal fun Project.registerCompileWorkflow(
         fileTree(component.compile.repoDir.get().asFile) {
           include("**/src/**")
           include(SUBBUILD_DESCRIPTOR_PATTERNS)
-          exclude(EXCLUDED_GENERATED_DIRS + EXCLUDED_METADATA)
+          exclude(MAVEN_EXCLUDED_DIRECTORIES + EXCLUDED_METADATA)
         }.files
       }
     )
@@ -66,7 +67,7 @@ internal fun Project.registerCompileWorkflow(
       providers.provider {
         fileTree(component.compile.repoDir.get().asFile) {
           include("**/pom.xml")
-          exclude(EXCLUDED_GENERATED_DIRS)
+          exclude(MAVEN_EXCLUDED_DIRECTORIES)
         }.files
       }
     )

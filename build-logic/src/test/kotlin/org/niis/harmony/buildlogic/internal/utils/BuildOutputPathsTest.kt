@@ -53,13 +53,6 @@ class BuildOutputPathsTest {
   }
 
   @Test
-  fun `provides deb artifacts root`() {
-    val root = BuildOutputPaths.debArtifactsRoot(project, "ap", project.provider { "1.2.3" }).get().asFile.toPath()
-    val relative = root.relativeTo(buildDir).toString().replace('\\', '/')
-    assertEquals("deb/ap/1.2.3", relative)
-  }
-
-  @Test
   fun `provides docker tar output path`() {
     val tar = BuildOutputPaths.dockerOutputTar(project, "ap", project.provider { "1.0.0" }).get().asFile.toPath()
     val relative = tar.relativeTo(buildDir).toString().replace('\\', '/')
@@ -92,5 +85,38 @@ class BuildOutputPathsTest {
     val debFingerprint = BuildOutputPaths.stagingFingerprint(project, "ap", Scope.DEB, "jammy").get().asFile.toPath()
     val debFingerprintRel = debFingerprint.relativeTo(buildDir).toString().replace('\\', '/')
     assertEquals("metadata/staging/ap/deb/jammy/fingerprint.sha256", debFingerprintRel)
+  }
+
+  @Test
+  fun `provides every component output root`() {
+    val roots = BuildOutputPaths.componentOutputRoots(project, "ap").map {
+      it.get().asFile.toPath().relativeTo(buildDir).toString().replace('\\', '/')
+    }
+    assertEquals(
+      listOf(
+        "staging/ap",
+        "metadata/compile/ap",
+        "metadata/staging/ap",
+        "metadata/docker/ap",
+        "metadata/deb/ap",
+        "docker/ap",
+        "deb/ap"
+      ),
+      roots
+    )
+  }
+
+  @Test
+  fun `provides bats tools dir`() {
+    val dir = BuildOutputPaths.batsToolsDir(project).get().asFile.toPath()
+    val relative = dir.relativeTo(buildDir).toString().replace('\\', '/')
+    assertEquals("tools/bats", relative)
+  }
+
+  @Test
+  fun `provides bats reports dir`() {
+    val dir = BuildOutputPaths.batsReportsDir(project).get().asFile.toPath()
+    val relative = dir.relativeTo(buildDir).toString().replace('\\', '/')
+    assertEquals("reports/bats", relative)
   }
 }
