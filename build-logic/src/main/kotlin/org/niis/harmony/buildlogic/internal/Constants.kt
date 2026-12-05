@@ -13,7 +13,7 @@ internal object Constants {
     // Compile
     const val DEFAULT_COMPILE_SKIP_TESTS: Boolean = false
     val DEFAULT_COMPILE_MAVEN_PROFILES: List<String> = emptyList()
-    val DEFAULT_COMPILE_MAVEN_GOALS: List<String> = listOf("clean", "package")
+    val DEFAULT_COMPILE_MAVEN_GOALS: List<String> = listOf("clean", "verify")
     const val DEFAULT_COMPILE_JAVA_VERSION: Int = 21
 
     // Debian packages
@@ -34,7 +34,9 @@ internal object Constants {
   }
 
   object MavenBuild {
-    // Default common Maven arguments
+    // Default common Maven arguments. Integration tests run and gate in packaging compiles:
+    // the AP failsafe verify goal is active, so an IT failure fails the build. The explicit
+    // skip path below still disables them together with the unit tests.
     val DEFAULT_ARGS: List<String> =
       listOf("-B", "--no-transfer-progress", "--fail-at-end")
 
