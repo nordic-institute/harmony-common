@@ -1,213 +1,567 @@
 #!/bin/bash
-set -euo pipefail
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)/harmony-common"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -Eeuo pipefail
+fi
 
-readonly DEFAULT_DB_PORT="3306"
+DATABASE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)" || exit 1
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "${DATABASE_LIB_DIR}/harmony-common" || {
+  if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; fi
+  return 1
+}
+readonly DATABASE_LIB_DIR
 
-parse_cli_args() {
-  # shellcheck disable=SC2034 # Used in sourced scripts
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap common::report_errexit ERR
+fi
+
+readonly DATABASE_DEFAULT_PORT="3306"
+
+readonly DATABASE_DEFAULT_TLS_MODE="verify-full"
+readonly DATABASE_TLS_TRANSFORM_CLASS="org.niis.harmony.jdbc.trust.HarmonyPemProviderTransform"
+readonly DATABASE_TLS_KEYSTORE_TYPE="HARMONY_PEM"
+readonly DATABASE_SYSTEM_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+
+database::parse_cli_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --mode)            MODE="$2";            shift 2 ;;
-      --stage)           STAGE="${2:+$2-}dbcli"; shift 2 ;;
-      --node-id)         NODE_ID="$2";         shift 2 ;;
-      --db-type)         DB_TYPE="$2";         shift 2 ;;
-      --db-url)          DB_URL="$2";          shift 2 ;;
-      --db-driver-class) DB_DRIVER_CLASS="$2"; shift 2 ;;
-      --db-host)         DB_HOST="$2";         shift 2 ;;
-      --db-port)         DB_PORT="$2";         shift 2 ;;
-      --db-schema)       DB_SCHEMA="$2";       shift 2 ;;
-      --db-user)         DB_USER="$2";         shift 2 ;;
-      --liquibase-home)  LIQUIBASE_HOME="$2";  shift 2 ;;
-      --driver-dir)      DRIVER_DIR="$2";      shift 2 ;;
-      --search-path)     SEARCH_PATH="$2";     shift 2 ;;
-      --changelog-file)  CHANGELOG_FILE="$2";  shift 2 ;;
-      --indent-output)   INDENT_OUTPUT=true;   shift ;;
-      --sql-show-sql-warnings) SQL_SHOW_SQL_WARNINGS=true; shift ;;
-      --) shift; LIQUIBASE_PASSTHROUGH_ARGS=("$@"); break ;;
-      *) die "Unknown option: $1" ;;
+      --mode)            database_mode="$2";            shift 2 ;;
+      --stage)           COMMON_STAGE="${2:+$2-}dbcli"; shift 2 ;;
+      --db-type)         database_type="$2";         shift 2 ;;
+      --db-url)          database_url="$2";          shift 2 ;;
+      --db-driver-class) database_driver_class="$2"; shift 2 ;;
+      --db-host)         database_host="$2";         shift 2 ;;
+      --db-port)         database_port="$2";         shift 2 ;;
+      --db-schema)       database_schema="$2";       shift 2 ;;
+      --db-user)         database_user="$2";         shift 2 ;;
+      --db-tls-mode)     database_tls_mode="$2";     shift 2 ;;
+      --db-tls-ca-path)  database_tls_ca_path="$2";  shift 2 ;;
+      --liquibase-home)  database_liquibase_home="$2";  shift 2 ;;
+      --driver-dir)      database_driver_dir="$2";      shift 2 ;;
+      --search-path)     database_search_path="$2";     shift 2 ;;
+      --changelog-file)  database_changelog_file="$2";  shift 2 ;;
+      --changelog-lock-wait-minutes) database_changelog_lock_wait_minutes="$2"; shift 2 ;;
+      --indent-output)   database_indent_output=true;   shift ;;
+      --sql-show-sql-warnings) database_sql_show_sql_warnings=true; shift ;;
+      --) shift; database_liquibase_passthrough_args=("$@"); break ;;
+      *) common::die "Unknown option: $1" ;;
     esac
   done
 }
 
-parse_db_url() {
+database::parse_url() {
   local url="$1"
   local no_scheme no_params hostport path host port ipv6_pattern
 
-  no_scheme="${url#*://}"                           # strip 'jdbc:<vendor>://' prefix
-  no_params="${no_scheme%%\?*}"                     # remove query string (e.g. "?param")
-  if [[ "$no_params" == */* ]]; then
-    hostport="${no_params%%/*}"                     # split at first "/" for host:port
-    path="${no_params#*/}"                          # remainder is schema/path
+  no_scheme="${url#*://}"
+  no_params="${no_scheme%%\?*}"
+  if [[ "${no_params}" == */* ]]; then
+    hostport="${no_params%%/*}"
+    path="${no_params#*/}"
   else
-    die "DB_URL parsing error: schema is required in URL"
+    common::die "database_url parsing error: schema is required in URL"
   fi
 
-  ipv6_pattern='^\[[0-9A-Fa-f:]+\](:[0-9]+)?$'      # IPv6 literal with optional port
-  if [[ "$hostport" =~ $ipv6_pattern ]]; then
-    host="${hostport%]*}"                           # strip from last "]" onwards
-    host="${host#[}"                                # drop leading "["
-    if [[ "$hostport" == *]:* ]]; then              # port present only when "]:" exists
+  ipv6_pattern='^\[[0-9A-Fa-f:]+\](:[0-9]+)?$'
+  if [[ "${hostport}" =~ ${ipv6_pattern} ]]; then
+    host="${hostport%]*}"
+    host="${host#[}"
+    if [[ "${hostport}" == *]:* ]]; then
       port="${hostport##*:}"
     else
       port=""
     fi
-  elif [[ "$hostport" == *:* ]]; then
-    host="${hostport%%:*}"                          # part before ":" for host
-    port="${hostport##*:}"                          # part after last ":" for port
+  elif [[ "${hostport}" == *:* ]]; then
+    host="${hostport%%:*}"
+    port="${hostport##*:}"
   else
-    host="$hostport"                                # no port present
-    port=""                                         # empty port
+    host="${hostport}"
+    port=""
   fi
 
-  DB_HOST="${DB_HOST:-$host}"
-  DB_PORT="${DB_PORT:-$port}"
-  DB_SCHEMA="${DB_SCHEMA:-$path}"
+  printf '%s\n%s\n%s\n' "${host}" "${port}" "${path}"
 }
 
-build_db_url() {
-  if [ -z "${DB_HOST:-}" ]; then
-    die "Missing required database host (DB_HOST); cannot construct database URL"
+database::build_url() {
+  local db_type="$1" db_host="$2" db_port="$3" db_schema="$4"
+  local mode="${5:-}" ca_path="${6:-}"
+
+  [[ -n "${db_host}" ]] \
+    || common::die "Missing required database host, cannot construct database URL"
+  [[ -n "${db_schema}" ]] \
+    || common::die "Missing required database schema, cannot construct database URL"
+  if [[ -z "${db_port}" ]]; then
+    db_port="${DATABASE_DEFAULT_PORT}"
+  fi
+  if [[ -z "${mode}" ]]; then
+    mode="${DATABASE_DEFAULT_TLS_MODE}"
   fi
 
-  DB_PORT="${DB_PORT:-$DEFAULT_DB_PORT}"
-  if [[ -z "${DB_SCHEMA:-}" ]]; then
-    die "Missing required database schema (DB_SCHEMA); cannot construct database URL"
-  fi
-
-  local url_prefix url_params
-  case "${DB_TYPE:-mysql}" in
+  local url_prefix fixed_params posture
+  case "${db_type:-mysql}" in
     mysql)
       url_prefix="jdbc:mysql://"
-      url_params="?sslMode=preferred&allowPublicKeyRetrieval=true&useLegacyDatetimeCode=false&serverTimezone=UTC"
+      fixed_params="&allowPublicKeyRetrieval=true&connectionTimeZone=UTC"
       ;;
     mariadb)
       url_prefix="jdbc:mariadb://"
-      url_params="?sslMode=preferred&useLegacyDatetimeCode=false&serverTimezone=UTC"
+      fixed_params="&connectionTimeZone=UTC"
       ;;
     *)
-      die "Unsupported database type: '${DB_TYPE}'. Supported types: mysql, mariadb."
+      common::die "Unsupported database type: '${db_type}'. Supported types: mysql, mariadb."
+      ;;
+  esac
+  posture="$(database::tls_url_params "${db_type}" "${mode}" "${ca_path}")" || return 1
+
+  local host_part="${db_host}"
+  [[ "${db_host}" == *:* ]] && host_part="[${db_host}]"
+  printf '%s%s:%s/%s?%s%s\n' "${url_prefix}" "${host_part}" "${db_port}" "${db_schema}" "${posture}" "${fixed_params}"
+}
+
+database::type_from_url() {
+  local url="$1"
+  case "${url}" in
+    jdbc:mysql:*)   printf '%s\n' "mysql" ;;
+    jdbc:mariadb:*) printf '%s\n' "mariadb" ;;
+    *)              common::die "Cannot determine database type for URL: ${url}" ;;
+  esac
+}
+
+database::driver_from_url() {
+  local url="$1"
+  case "${url}" in
+    jdbc:mysql:*)   printf '%s\n' "com.mysql.cj.jdbc.Driver" ;;
+    jdbc:mariadb:*) printf '%s\n' "org.mariadb.jdbc.Driver" ;;
+    *)              common::die "Cannot determine JDBC driver for URL: ${url}" ;;
+  esac
+}
+
+database::dialect_from_driver() {
+  local driver_class="$1"
+  case "${driver_class}" in
+    com.mysql.cj.jdbc.Driver) printf '%s\n' "org.hibernate.dialect.MySQLDialect" ;;
+    org.mariadb.jdbc.Driver)  printf '%s\n' "org.hibernate.dialect.MariaDBDialect" ;;
+    *)                        printf '%s\n' "" ;;
+  esac
+}
+
+database::tls_mode_verifies() {
+  case "$1" in
+    verify-ca|verify-full) return 0 ;;
+    *)                     return 1 ;;
+  esac
+}
+
+database::client_tls_options() {
+  local client_command="$1" mode="$2" ca_path="${3:-}"
+  local family="mysql"
+
+  if [[ "${client_command}" == mariadb* ]]; then
+    family="mariadb"
+  fi
+
+  if [[ -z "${ca_path}" ]]; then
+    ca_path="${DATABASE_SYSTEM_CA_BUNDLE}"
+  fi
+
+  case "${family}:${mode}" in
+    mysql:disabled)     printf '%s\n' '--ssl-mode=DISABLED' '--get-server-public-key' ;;
+    mysql:preferred)    printf '%s\n' '--ssl-mode=PREFERRED' '--get-server-public-key' ;;
+    mysql:verify-ca)    printf '%s\n' '--ssl-mode=VERIFY_CA' "--ssl-ca=${ca_path}" ;;
+    mysql:verify-full)  printf '%s\n' '--ssl-mode=VERIFY_IDENTITY' "--ssl-ca=${ca_path}" ;;
+    mariadb:disabled)   printf '%s\n' '--skip-ssl' ;;
+    mariadb:preferred)  printf '%s\n' '--ssl' '--skip-ssl-verify-server-cert' ;;
+    mariadb:verify-ca)
+      common::log INFO "database TLS posture 'verify-ca' is applied by the MariaDB client family as full verification, which also checks the server's host name"
+      printf '%s\n' "--ssl-ca=${ca_path}" '--ssl-verify-server-cert'
+      ;;
+    mariadb:verify-full) printf '%s\n' "--ssl-ca=${ca_path}" '--ssl-verify-server-cert' ;;
+    *) common::die "database::client_tls_options: unsupported database TLS mode '${mode}' (disabled, preferred, verify-ca or verify-full)" ;;
+  esac
+}
+
+database::tls_file_name() {
+  local datasource="$1" base_name="$2"
+  case "${datasource}" in
+    main)      printf '%s\n' "${base_name}" ;;
+    scheduler) printf '%s\n' "scheduler-${base_name}" ;;
+    *)         common::die "database::tls_file_name: unknown datasource '${datasource}' (main or scheduler)" ;;
+  esac
+}
+
+database::tls_ca_payload_path() {
+  local datasource="$1" runtime_dir="$2" file_name
+  file_name="$(database::tls_file_name "${datasource}" "db-ca.pem")" || return 1
+  printf '%s\n' "${runtime_dir}/${file_name}"
+}
+
+database::tls_effective_ca_path() {
+  local datasource="$1" ca_path="$2" ca_payload="$3" runtime_dir="$4"
+  if [[ -n "${ca_payload}" ]]; then
+    database::tls_ca_payload_path "${datasource}" "${runtime_dir}" || return 1
+  elif [[ -n "${ca_path}" ]]; then
+    printf '%s\n' "${ca_path}"
+  fi
+}
+
+database::tls_composes_provider() {
+  local db_type="$1" mode="$2" ca_path="$3"
+
+  [[ -n "${db_type}" ]] || db_type="mysql"
+  [[ "${db_type}" == "mysql" ]] || return 1
+  database::tls_mode_verifies "${mode}" || return 1
+
+  [[ -n "${ca_path}" ]]
+}
+
+database::tls_refuse_unembeddable() {
+  local label="$1" path="$2"
+  local embeddable='^/[^?&#%+[:space:]]+$'
+
+  [[ "${path}" =~ ${embeddable} ]] \
+    || common::die "${label} cannot be embedded in the JDBC URL: '${path}' contains a character the URL reserves (? & # % + or whitespace)"
+}
+
+database::tls_url_params() {
+  local db_type="$1" mode="$2" ca_path="$3" params server_ca_file
+  [[ -n "${db_type}" ]] || db_type="mysql"
+
+  case "${db_type}:${mode}" in
+    mysql:disabled)      params="sslMode=disabled" ;;
+    mysql:preferred)     params="sslMode=preferred" ;;
+    mysql:verify-ca)     params="sslMode=verify_ca" ;;
+    mysql:verify-full)   params="sslMode=verify_identity" ;;
+    mariadb:disabled)    params="sslMode=disable" ;;
+    mariadb:preferred)   params="sslMode=disable" ;;
+    mariadb:verify-ca)   params="sslMode=verify-ca" ;;
+    mariadb:verify-full) params="sslMode=verify-full" ;;
+    mysql:*|mariadb:*)
+      common::die "Unsupported database TLS mode: '${mode}'. Supported modes: disabled, preferred, verify-ca, verify-full."
+      ;;
+    *)
+      common::die "Unsupported database type: '${db_type}'. Supported types: mysql, mariadb."
       ;;
   esac
 
-  local host_part="$DB_HOST"
-  [[ "$DB_HOST" == *:* ]] && host_part="[$DB_HOST]"  # bracket IPv6 addresses
-  DB_URL="${url_prefix}${host_part}:${DB_PORT}/${DB_SCHEMA}${url_params}"
-}
-
-resolve_db_connection_details() {
-  if [[ -n "${DB_URL:-}" ]]; then
-    parse_db_url "$DB_URL"
-    log DEBUG "Using provided database URL: $DB_URL"
-  elif [[ -n "${DB_HOST:-}" ]]; then
-    build_db_url
-    log DEBUG "Constructed database URL from host, port and schema: $DB_URL"
-  else
-    die "Missing required database configuration: set DB_URL or DB_HOST"
+  if database::tls_composes_provider "${db_type}" "${mode}" "${ca_path}"; then
+    params="${params}&propertiesTransform=${DATABASE_TLS_TRANSFORM_CLASS}"
+    params="${params}&trustCertificateKeyStoreUrl=file://${ca_path}"
+    params="${params}&trustCertificateKeyStoreType=${DATABASE_TLS_KEYSTORE_TYPE}"
+    params="${params}&fallbackToSystemTrustStore=false"
+  elif [[ "${db_type}" == "mariadb" ]] && database::tls_mode_verifies "${mode}"; then
+    server_ca_file="${ca_path:-${DATABASE_SYSTEM_CA_BUNDLE}}"
+    params="${params}&serverSslCert=${server_ca_file}"
   fi
 
-  if [[ -z "${DB_DRIVER_CLASS:-}" ]]; then
-    case "${DB_URL:-}" in
-      jdbc:mysql:*)   DB_DRIVER_CLASS="com.mysql.cj.jdbc.Driver" ;;
-      jdbc:mariadb:*) DB_DRIVER_CLASS="org.mariadb.jdbc.Driver" ;;
-      *)              die "Cannot determine JDBC driver for URL: ${DB_URL}" ;;
+  printf '%s\n' "${params}"
+}
+
+database::url_with_tls_params() {
+  local url="$1" db_type="$2" mode="$3" ca_path="$4" posture separator="?"
+  posture="$(database::tls_url_params "${db_type}" "${mode}" "${ca_path}")" || return 1
+  [[ "${url}" != *\?* ]] || separator="&"
+  printf '%s%s%s\n' "${url}" "${separator}" "${posture}"
+}
+
+database::url_query_pairs() {
+  local -n ref_database_url_query_pairs_out="$1"
+  local ref_database_url_query_pairs_url="$2"
+  local ref_database_url_query_pairs_query="${ref_database_url_query_pairs_url#*\?}"
+  ref_database_url_query_pairs_out=()
+  [[ "${ref_database_url_query_pairs_query}" != "${ref_database_url_query_pairs_url}" ]] || return 0
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  IFS='&' read -ra ref_database_url_query_pairs_out <<<"${ref_database_url_query_pairs_query}"
+}
+
+database::url_normalized_name() {
+  local raw="$1" trimmed decoded
+  trimmed="${raw#"${raw%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  decoded="${trimmed//\\/\\\\}"
+  decoded="$(printf '%b' "${decoded//%/\\x}")"
+  printf '%s' "${decoded,,}"
+}
+
+database::url_refuse_tls_parameters() {
+  local url_variable="$1" mode_variable="$2" ca_variable="$3" url="$4"
+  if [[ "${url}" == *'#'* ]]; then
+    common::die "${url_variable} carries a '#', which the platform refuses in a database URL because the MySQL driver drops everything after it and the MariaDB driver reads it into a value, remove it from the URL."
+  fi
+  local -a pairs
+  database::url_query_pairs pairs "${url}"
+  local pair name normalized
+  for pair in "${pairs[@]}"; do
+    name="${pair%%=*}"
+    normalized="$(database::url_normalized_name "${name}")"
+    case "${normalized}" in
+      sslmode|usessl|requiressl|verifyservercertificate|fallbacktosystemtruststore|serversslcert|trustservercertificate|disablesslhostnameverification|trustcertificatekeystore*|truststore*)
+        common::die "${url_variable} carries the driver parameter '${name}': the database TLS posture is set through ${mode_variable} and ${ca_variable}, remove the parameter from the URL."
+        ;;
+      *) ;;
     esac
-  fi
-
-  DB_SCHEMA="${DB_SCHEMA:-}"
-  DB_PORT="${DB_PORT:-$DEFAULT_DB_PORT}"
+  done
 }
 
-resolve_db_hibernate_dialect() {
-  if [[ -n "${DB_HIBERNATE_DIALECT:-}" ]]; then
-    return 0
-  fi
+database::url_refuse_provider_parameters() {
+  local url_variable="$1" url="$2"
+  local -a pairs
+  database::url_query_pairs pairs "${url}"
+  local pair name normalized
+  for pair in "${pairs[@]}"; do
+    name="${pair%%=*}"
+    normalized="$(database::url_normalized_name "${name}")"
+    case "${normalized}" in
+      propertiestransform|keystoreprovider)
+        common::die "${url_variable} carries the driver parameter '${name}': the database TLS posture of this datasource registers the platform's own trust provider on the connection, remove the parameter from the URL."
+        ;;
+      *) ;;
+    esac
+  done
+}
 
-  case "${DB_DRIVER_CLASS:-}" in
-    com.mysql.cj.jdbc.Driver) DB_HIBERNATE_DIALECT="org.hibernate.dialect.MySQL8Dialect" ;;
-    org.mariadb.jdbc.Driver)  DB_HIBERNATE_DIALECT="org.hibernate.dialect.MariaDB106Dialect" ;;
+database::settle_tls_posture() {
+  database_tls_mode="${database_tls_mode:-${HARMONY_DB_TLS_MODE:-${DATABASE_DEFAULT_TLS_MODE}}}"
+  database_tls_ca_path="${database_tls_ca_path:-${HARMONY_DB_TLS_CA_PATH:-}}"
+  case "${database_tls_mode}" in
+    disabled|preferred|verify-ca|verify-full) ;;
+    *) common::die "Unsupported database TLS mode: '${database_tls_mode}'. Supported modes: disabled, preferred, verify-ca, verify-full." ;;
   esac
 }
 
-validate_db_connection_details() {
-  if [[ -z "${DB_URL:-}" || -z "${DB_HOST:-}" || -z "${DB_PORT:-}" || -z "${DB_SCHEMA:-}" ]]; then
-    die "Database parameter validation failed: DB_URL, DB_HOST, DB_PORT, and DB_SCHEMA must not be empty"
-  fi
+database::settle_tls_embedded_ca() {
+  database_tls_embedded_ca=""
+  database::tls_mode_verifies "${database_tls_mode}" || return 0
+  [[ -n "${database_tls_ca_path}" ]] || return 0
+  database::tls_refuse_unembeddable "--db-tls-ca-path" "${database_tls_ca_path}"
+  database_tls_embedded_ca="${database_tls_ca_path}"
 }
 
-print_connection_info() {
-  log DEBUG "Database connection information:"
-  log DEBUG "  URL: $DB_URL"
-  log DEBUG "  Driver class: $DB_DRIVER_CLASS"
-  log DEBUG "  Hibernate dialect: $DB_HIBERNATE_DIALECT"
-  log DEBUG "  Host: $DB_HOST"
-  log DEBUG "  Port: $DB_PORT"
-  log DEBUG "  Schema: $DB_SCHEMA"
+database::resolve_connection_details() {
+  if [[ -n "${database_url:-}" ]]; then
+    local parsed_output parsed_host parsed_port parsed_schema
 
-  printf '%s %s %s %s %s %s\n' "$DB_URL" "$DB_DRIVER_CLASS" "$DB_HIBERNATE_DIALECT" "$DB_HOST" "$DB_PORT" "$DB_SCHEMA"
-}
+    parsed_output="$(database::parse_url "${database_url}")" \
+      || common::die "Failed to parse the database URL: ${database_url}"
+    { read -r parsed_host; read -r parsed_port; read -r parsed_schema; } <<<"${parsed_output}"
 
-wait_for_db() {
-  if [[ -z "${DB_USER:-}" || -z "${DB_PASSWORD:-}" ]]; then
-    die "Database user and password must be set"
+    database_host="${database_host:-${parsed_host}}"
+    database_port="${database_port:-${parsed_port}}"
+    database_schema="${database_schema:-${parsed_schema}}"
+
+    common::log DEBUG "Using provided database URL: ${database_url}"
+  elif [[ -n "${database_host:-}" ]]; then
+    database::settle_tls_embedded_ca
+
+    database_url="$(database::build_url "${database_type:-}" "${database_host}" "${database_port:-}" "${database_schema:-}" \
+      "${database_tls_mode}" "${database_tls_embedded_ca}")" || return 1
+
+    common::log DEBUG "Constructed database URL from host, port and schema: ${database_url}"
+  else
+    common::die "Missing required database configuration: set DB_URL or DB_HOST"
   fi
 
-  log INFO "Waiting for database ${DB_HOST}:${DB_PORT} to become available..."
-
-  # shellcheck disable=SC2016 # Single quotes intentional: $1/$2/$3 are positional args inside bash -c
-  if ! MYSQL_PWD="$DB_PASSWORD" timeout 60 bash -c \
-      'until mysqladmin ping -h "$1" -P "$2" -u "$3" >/dev/null 2>&1; do sleep 3; done' \
-      -- "$DB_HOST" "$DB_PORT" "$DB_USER"; then
-    die "Unable to connect to the database at ${DB_HOST}:${DB_PORT}. Exiting."
+  if [[ -z "${database_driver_class:-}" ]]; then
+    database_driver_class="$(database::driver_from_url "${database_url}")" || return 1
   fi
 
-  log INFO "Database is available"
+  database_schema="${database_schema:-}"
+  database_port="${database_port:-${DATABASE_DEFAULT_PORT}}"
 }
 
-build_liquibase_classpath() {
-  local cp="$LIQUIBASE_HOME"
+database::wait_for_server() {
+  [[ -n "${database_user:-}" ]] || common::die "Database user must be set"
+
+  common::log INFO "Waiting for database ${database_host}:${database_port} to become available..."
+
+  local admin_client options_text
+  local -a tls_options
+
+  admin_client="$(common::db_client_command admin)" || return 1
+  options_text="$(database::client_tls_options "${admin_client}" preferred)" || return 1
+  readarray -t tls_options <<<"${options_text}"
+
+  # shellcheck disable=SC2016 # Single quotes intentional: $1 to $4 and the options from $5 on are positional args inside bash -c
+  if ! timeout 60 bash -c \
+      'until "$4" "${@:5}" ping -h "$1" -P "$2" -u "$3" >/dev/null 2>&1
+       do sleep 3
+       done' \
+      -- "${database_host}" "${database_port}" "${database_user}" "${admin_client}" "${tls_options[@]}"; then
+    common::die "Unable to connect to the database at ${database_host}:${database_port}. Exiting."
+  fi
+
+  common::log INFO "Database is available"
+}
+
+database::build_liquibase_classpath() {
+  local cp="${database_liquibase_home}"
   local jar
   for jar in \
-    "$DRIVER_DIR/mysql-connector-j.jar" \
-    "$DRIVER_DIR/mariadb-java-client.jar"; do
-    [[ -f "$jar" ]] || continue
-    cp="$cp:$jar"
+    "${database_driver_dir}/mysql-connector-j.jar" \
+    "${database_driver_dir}/mariadb-java-client.jar"; do
+    [[ -f "${jar}" ]] || continue
+    cp="${cp}:${jar}"
   done
-  printf '%s' "$cp"
+  for jar in "${database_liquibase_home}"/ext/*.jar; do
+    [[ -f "${jar}" ]] || continue
+    cp="${cp}:${jar}"
+  done
+  printf '%s' "${cp}"
 }
 
-resolve_liquibase_defaults() {
-  : "${LIQUIBASE_HOME:=$_HARMONY_PKG_DIR/liquibase}"
-  : "${DRIVER_DIR:=$_HARMONY_PKG_DIR/tomcat/lib}"
-  : "${SEARCH_PATH:=$_HARMONY_PKG_DIR/db}"
-  : "${CHANGELOG_FILE:=db.changelog.xml}"
-  : "${SQL_SHOW_SQL_WARNINGS:=false}"
+database::resolve_liquibase_defaults() {
+  if [[ -z "${database_liquibase_home:-}" ]]; then
+    database_liquibase_home="${COMMON_PKG_DIR}/liquibase"
+  fi
+  if [[ -z "${database_driver_dir:-}" ]]; then
+    database_driver_dir="${COMMON_PKG_DIR}/tomcat/lib"
+  fi
+  if [[ -z "${database_search_path:-}" ]]; then
+    database_search_path="${COMMON_PKG_DIR}/db"
+  fi
+  if [[ -z "${database_changelog_file:-}" ]]; then
+    database_changelog_file="db.changelog.xml"
+  fi
+  if [[ -z "${database_sql_show_sql_warnings:-}" ]]; then
+    database_sql_show_sql_warnings="false"
+  fi
 }
 
-validate_liquibase_prerequisites() {
-  [[ -n "${DB_PASSWORD:-}" ]] || die "DB_PASSWORD must be set"
-  [[ -n "${DB_USER:-}" ]] || die "--db-user is required"
-  [[ ${#LIQUIBASE_PASSTHROUGH_ARGS[@]} -gt 0 ]] || die "No liquibase command specified after '--'"
-  [[ -x "$LIQUIBASE_HOME/liquibase" ]] || die "Liquibase binary not found or not executable: $LIQUIBASE_HOME/liquibase"
+database::validate_liquibase_prerequisites() {
+  [[ -n "${database_password:-}" ]] || common::die "HARMONY_DB_PASSWORD must be set"
+  [[ -n "${database_user:-}" ]] || common::die "--db-user is required"
+  [[ ${#database_liquibase_passthrough_args[@]} -gt 0 ]] || common::die "No liquibase command specified after '--'"
+  [[ -x "${database_liquibase_home}/liquibase" ]] || common::die "Liquibase binary not found or not executable: ${database_liquibase_home}/liquibase"
+  [[ -z "${database_changelog_lock_wait_minutes:-}" || "${database_changelog_lock_wait_minutes}" =~ ^[1-9][0-9]*$ ]] \
+    || common::die "--changelog-lock-wait-minutes must be a positive integer, got: '${database_changelog_lock_wait_minutes}'"
 }
 
-exec_liquibase() {
+database::log_changelog_lock_holder() {
+  local holder
+  holder="$(MYSQL_PWD="${database_password}" "${database_client_sql}" "${database_client_tls_options[@]}" \
+    -h"${database_host}" -P"${database_port}" -u"${database_user}" -D"${database_schema}" \
+    -N -s -e "SELECT CONCAT(LOCKEDBY, ' since ', LOCKGRANTED) FROM DATABASECHANGELOGLOCK WHERE LOCKED=1;" 2>/dev/null)" \
+    || return 0
+  [[ -n "${holder}" ]] || return 0
+
+  common::log INFO "Database changelog lock is held by ${holder}. Waiting up to ${database_changelog_lock_wait_minutes} minutes for that migration to complete."
+}
+
+database::legacy_changelog_names() {
+  local package
+  package="$(basename "${COMMON_PKG_DIR}")"
+  case "${package}" in
+    harmony-ap)
+      printf '%s\n' db.changelog.xml opt/harmony-ap/db/db.changelog.xml /opt/harmony-ap/db/db.changelog.xml
+      ;;
+    harmony-smp)
+      printf '%s\n' opt/harmony-smp/db/db.changelog.xml /opt/harmony-smp/db/db.changelog.xml
+      ;;
+    *) common::die "No legacy changelog names are known for '${package}' (harmony-ap or harmony-smp)." ;;
+  esac
+}
+
+database::schema_history_count() {
+  local query="$1"
+  MYSQL_PWD="${database_password}" "${database_client_sql}" "${database_client_tls_options[@]}" \
+    -h"${database_host}" -P"${database_port}" -u"${database_user}" -D"${database_schema}" \
+    -N -s -e "${query}"
+}
+
+database::die_on_unreadable_history() {
+  local message="$1"
+  common::log ERROR "${message}"
+  if database::tls_mode_verifies "${database_tls_mode}"; then
+    common::log ERROR "The read from ${database_host}:${database_port} ran under the database TLS posture '${database_tls_mode}'. When the client's error above is a TLS or certificate failure, check the following:"
+    database::log_tls_verification_advice
+  fi
+  exit 1
+}
+
+database::refuse_legacy_ledger() {
+  local package names_text name in_list="" answer
+  local unreadable="Refusing to apply ${database_changelog_file}: the schema history of ${database_schema} could not be read, so it cannot be told from that of a 2.x installation. Nothing was applied."
+  package="$(basename "${COMMON_PKG_DIR}")"
+  names_text="$(database::legacy_changelog_names)" || return 1
+  local -a names=()
+  readarray -t names <<<"${names_text}"
+  for name in "${names[@]}"; do
+    in_list+="${in_list:+, }'${name}'"
+  done
+
+  answer="$(database::schema_history_count "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'DATABASECHANGELOG'")" \
+    || database::die_on_unreadable_history "${unreadable}"
+  [[ "${answer}" =~ ^[0-9]+$ ]] || common::die "${unreadable}"
+  [[ "${answer}" != 0 ]] || return 0
+
+  answer="$(database::schema_history_count "SELECT COUNT(*) FROM DATABASECHANGELOG WHERE FILENAME IN (${in_list})")" \
+    || database::die_on_unreadable_history "${unreadable}"
+  [[ "${answer}" =~ ^[0-9]+$ ]] || common::die "${unreadable}"
+  [[ "${answer}" == 0 ]] \
+    || common::die "Refusing to apply ${database_changelog_file}: this database still carries the schema history of a ${package} 2.x installation. Stop every node and run ${COMMON_PKG_DIR}/bin/harmony-migrate, then start again."
+}
+
+database::settle_changelog_metadata() {
+  local settle_sql
+  settle_sql=$(cat <<'SQL'
+CREATE TABLE IF NOT EXISTS DATABASECHANGELOGLOCK (ID INT NOT NULL,
+  `LOCKED` TINYINT(1) NOT NULL, LOCKGRANTED datetime NULL,
+  LOCKEDBY VARCHAR(255) NULL,
+  CONSTRAINT PK_DATABASECHANGELOGLOCK PRIMARY KEY (ID));
+INSERT IGNORE INTO DATABASECHANGELOGLOCK (ID, `LOCKED`) VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS DATABASECHANGELOG (ID VARCHAR(255) NOT NULL,
+  AUTHOR VARCHAR(255) NOT NULL, FILENAME VARCHAR(255) NOT NULL,
+  DATEEXECUTED datetime NOT NULL, ORDEREXECUTED INT NOT NULL,
+  EXECTYPE VARCHAR(10) NOT NULL, MD5SUM VARCHAR(35) NULL,
+  `DESCRIPTION` VARCHAR(255) NULL, COMMENTS VARCHAR(255) NULL,
+  TAG VARCHAR(255) NULL, LIQUIBASE VARCHAR(20) NULL,
+  CONTEXTS VARCHAR(255) NULL, LABELS VARCHAR(255) NULL,
+  DEPLOYMENT_ID VARCHAR(10) NULL);
+SQL
+  )
+  MYSQL_PWD="${database_password}" "${database_client_sql}" "${database_client_tls_options[@]}" \
+    -h"${database_host}" -P"${database_port}" -u"${database_user}" -D"${database_schema}" \
+    -e "${settle_sql}" 2>/dev/null \
+    || common::log WARN "Could not settle the changelog metadata tables, falling back to Liquibase's own creation."
+}
+
+database::adjust_migration_url_for_snapshot_isolation() {
+  [[ "${database_driver_class}" == "org.mariadb.jdbc.Driver" ]] || return 0
+  [[ "${database_url}" != *sessionVariables=* ]] || return 0
+  MYSQL_PWD="${database_password}" "${database_client_sql}" "${database_client_tls_options[@]}" \
+    -h"${database_host}" -P"${database_port}" -u"${database_user}" -D"${database_schema}" \
+    -N -s -e "SELECT @@innodb_snapshot_isolation;" >/dev/null 2>&1 \
+    || return 0
+  local separator="?"
+  [[ "${database_url}" != *\?* ]] || separator="&"
+  database_url="${database_url}${separator}sessionVariables=innodb_snapshot_isolation=0"
+}
+
+database::log_tls_verification_advice() {
+  local package
+  package="$(basename "${COMMON_PKG_DIR}")"
+  common::log ERROR "A verifiable server certificate for that host name is required under this mode. If the server presents a private CA, set HARMONY_DB_TLS_CA_PATH to that CA file. To keep an unverified connection consciously, set HARMONY_DB_TLS_MODE=preferred or disabled."
+  if [[ "${package}" == harmony-ap ]]; then
+    common::log ERROR "A separate scheduler database takes these two settings from HARMONY_SCHEDULER_DB_TLS_MODE and HARMONY_SCHEDULER_DB_TLS_CA_PATH when it sets them, and from the two above otherwise."
+  fi
+}
+
+database::exec_liquibase() {
   local classpath
-  classpath="$(build_liquibase_classpath)"
+  classpath="$(database::build_liquibase_classpath)"
 
   local args=(
-    --driver="$DB_DRIVER_CLASS"
-    --classpath="$classpath"
-    --search-path="$SEARCH_PATH"
-    --changelog-file="$CHANGELOG_FILE"
-    --url="$DB_URL"
-    --username="$DB_USER"
+    --driver="${database_driver_class}"
+    --classpath="${classpath}"
+    --search-path="${database_search_path}"
+    --changelog-file="${database_changelog_file}"
+    --url="${database_url}"
+    --username="${database_user}"
     --show-banner=false
     --analytics-enabled=false
   )
 
-  if [[ "$SQL_SHOW_SQL_WARNINGS" == true ]]; then
+  if [[ "${database_sql_show_sql_warnings}" == true ]]; then
     args+=(--sql-show-sql-warnings=true)
   else
     args+=(--sql-show-sql-warnings=false)
@@ -215,47 +569,105 @@ exec_liquibase() {
 
   local env_args=(
     env -i
-    PATH="$PATH"
-    LIQUIBASE_COMMAND_PASSWORD="$DB_PASSWORD"
+    PATH="${PATH}"
+    LC_ALL=C.UTF-8
+    JAVA_OPTS=-Dmariadb.logging.fallback=JDK
+    LIQUIBASE_COMMAND_PASSWORD="${database_password}"
   )
-  [[ -z "${JAVA_HOME:-}" ]] || env_args+=(JAVA_HOME="$JAVA_HOME")
+  [[ -z "${JAVA_HOME:-}" ]] || env_args+=(JAVA_HOME="${JAVA_HOME}")
 
-  if [[ "${INDENT_OUTPUT:-}" == true ]]; then
-    "${env_args[@]}" "$LIQUIBASE_HOME/liquibase" "${args[@]}" \
-      "${LIQUIBASE_PASSTHROUGH_ARGS[@]}" 2>&1 | sed 's/^/    /'
-  else
-    "${env_args[@]}" "$LIQUIBASE_HOME/liquibase" "${args[@]}" \
-      "${LIQUIBASE_PASSTHROUGH_ARGS[@]}"
+  if [[ -n "${database_changelog_lock_wait_minutes:-}" ]]; then
+    env_args+=(LIQUIBASE_CHANGELOG_LOCK_WAIT_TIME_IN_MINUTES="${database_changelog_lock_wait_minutes}")
+    database::log_changelog_lock_holder
   fi
+
+  local output_file
+  output_file="$(mktemp)" || return 1
+  local -a run_status=()
+  if [[ "${database_indent_output:-}" == true ]]; then
+    if "${env_args[@]}" "${database_liquibase_home}/liquibase" "${args[@]}" \
+      "${database_liquibase_passthrough_args[@]}" 2>&1 | tee "${output_file}" | sed -u 's/^/    /'; then
+      run_status=("${PIPESTATUS[@]}")
+    else
+      run_status=("${PIPESTATUS[@]}")
+    fi
+  else
+    if "${env_args[@]}" "${database_liquibase_home}/liquibase" "${args[@]}" \
+      "${database_liquibase_passthrough_args[@]}" 2>&1 | tee "${output_file}"; then
+      run_status=("${PIPESTATUS[@]}")
+    else
+      run_status=("${PIPESTATUS[@]}")
+    fi
+  fi
+  if (( run_status[0] != 0 )) && grep -Fq 'Connection could not be created to' "${output_file}"; then
+    if [[ "${DATABASE_COMPOSED_FROM_TUPLE:-false}" == true ]]; then
+      common::log ERROR "The connection check to ${database_host}:${database_port} under the database TLS posture '${database_tls_mode}' failed. The client reported:"
+      cat "${output_file}" >&2
+      if database::tls_mode_verifies "${database_tls_mode}"; then
+        database::log_tls_verification_advice
+      fi
+    else
+      common::log ERROR "The connection to the database URL failed before any migration ran. The client reported:"
+      cat "${output_file}" >&2
+      common::log ERROR "The URL carries its own TLS settings."
+    fi
+  fi
+  rm -f "${output_file}"
+  return "${run_status[0]}"
 }
 
-main() {
-  LIQUIBASE_PASSTHROUGH_ARGS=()
+database::main() {
+  database_liquibase_passthrough_args=()
 
-  parse_cli_args "$@"
+  database::parse_cli_args "$@"
+  readonly COMMON_STAGE
 
-  case "$MODE" in
-    get-connection-details)
-      resolve_db_connection_details
-      resolve_db_hibernate_dialect
-      validate_db_connection_details
-      print_connection_info
-      ;;
+  common::secret_env_value HARMONY_DB_PASSWORD database_password
+
+  case "${database_mode}" in
     wait-for-db)
-      wait_for_db
+      if [[ -z "${database_host:-}" && -n "${database_url:-}" ]]; then
+        local parsed_output parsed_host parsed_port parsed_schema
+        parsed_output="$(database::parse_url "${database_url}")" \
+          || common::die "Failed to parse the database URL: ${database_url}"
+        { read -r parsed_host; read -r parsed_port; read -r parsed_schema; } <<<"${parsed_output}"
+        database_host="${database_host:-${parsed_host}}"
+        database_port="${database_port:-${parsed_port}}"
+        database_schema="${database_schema:-${parsed_schema}}"
+      fi
+      database::wait_for_server
       ;;
     liquibase)
-      resolve_liquibase_defaults
-      validate_liquibase_prerequisites
-      resolve_db_connection_details
-      exec_liquibase
+      database::resolve_liquibase_defaults
+      database::validate_liquibase_prerequisites
+      database::settle_tls_posture
+      DATABASE_COMPOSED_FROM_TUPLE=false
+      [[ -n "${database_url:-}" ]] || DATABASE_COMPOSED_FROM_TUPLE=true
+      readonly DATABASE_COMPOSED_FROM_TUPLE
+      database::resolve_connection_details
+
+      if [[ "${DATABASE_COMPOSED_FROM_TUPLE}" == true ]]; then
+        common::log INFO "Running ${database_changelog_file} under the database TLS posture '${database_tls_mode}'"
+      fi
+
+      local options_text
+      database_client_sql="$(common::db_client_command sql)" || return 1
+      options_text="$(database::client_tls_options "${database_client_sql}" "${database_tls_mode}" "${database_tls_ca_path}")" || return 1
+      readarray -t database_client_tls_options <<<"${options_text}"
+
+      if [[ "${database_liquibase_passthrough_args[0]}" == update ]]; then
+        database::refuse_legacy_ledger || return 1
+      fi
+      database::settle_changelog_metadata
+      database::adjust_migration_url_for_snapshot_isolation
+      database::exec_liquibase
       ;;
     *)
-      die "Unsupported mode: $MODE. Available modes: get-connection-details, wait-for-db, liquibase."
+      common::die "Unsupported mode: ${database_mode}. Available modes: wait-for-db, liquibase."
       ;;
   esac
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  main "$@"
+  database::main "$@"
 fi
