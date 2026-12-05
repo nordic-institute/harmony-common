@@ -15,6 +15,11 @@ internal fun Project.registerDebWorkflows(
   assembleDebTasksByDistro: Map<String, TaskProvider<AssembleStagingTask>>
 ): Map<String, TaskProvider<BuildDebTask>> {
 
+  val rootDirectory = ctx.root.layout.projectDirectory
+  val absoluteGpgHome = component.deb.gpgHome.map { home ->
+    if (home.isBlank()) home else rootDirectory.file(home).asFile.absolutePath
+  }
+
   return component.deb.distros.get().associateWith { distro ->
     val taskName = "buildDeb${component.name.toTaskName()}${distro.toTaskName()}"
     tasks.register(taskName, BuildDebTask::class.java) {
@@ -32,7 +37,7 @@ internal fun Project.registerDebWorkflows(
 
       this.debSign.set(component.deb.sign)
       this.debKeyId.set(component.deb.keyId)
-      this.gpgHome.set(component.deb.gpgHome)
+      this.gpgHome.set(absoluteGpgHome)
       this.sourceDateEpoch.set(component.buildInfo.epoch)
       this.buildNumber.set(component.buildInfo.buildNumber)
 
@@ -41,6 +46,12 @@ internal fun Project.registerDebWorkflows(
       this.builderImageTag.set(ctx.build.debBuilderTag)
       this.builderPullPolicy.set(ctx.build.debBuilderPullPolicy)
       this.cacheRestoreOnly.set(ctx.build.cache.restoreOnly)
+
+      val debSign = this.debSign
+      outputs.upToDateWhen { !debSign.get() }
+      outputs.cacheIf("Signing makes artifacts host-dependent") {
+        !debSign.get()
+      }
 
       this.debOutDir.set(
         BuildOutputPaths.debOutputDir(project, component.name, component.version, distro)

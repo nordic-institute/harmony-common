@@ -2,7 +2,6 @@ package org.niis.harmony.buildlogic.models
 
 enum class DockerOutputMode(val rawValue: String) {
   LOAD("load"),
-  PUSH("push"),
   TAR("tar"),
   OCI_DIR("oci-dir"),
   OCI_TAR("oci-tar");

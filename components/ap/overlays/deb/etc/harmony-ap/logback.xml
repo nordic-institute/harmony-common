@@ -1,0 +1,174 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<configuration>
+    <conversionRule conversionWord="domibusLine" class="eu.domibus.logging.DomibusLineOfCallerConverter"/>
+    <conversionRule conversionWord="classNameConverter" class="eu.domibus.logging.DomibusClassNameOfCallerConverter"/>
+    <property name="encoderPattern"
+      value="%d{ISO8601} [%X{d_user}] [%X{d_domain}] [%X{d_messageId}] [%X{d_messageEntityId}] [%thread] %5p %classNameConverter{1}:%domibusLine - %m%n"
+      scope="global"/>
+    <property name="statisticsPattern" value="%d{ISO8601} %5p %classNameConverter{1}:%domibusLine - %m%n" scope="global"/>
+    <property name="logdir" value="${HARMONY_LOG_DIR:-/var/log/harmony-ap}" />
+
+    <!-- multitenancy: start include domains config files here -->
+    <!-- in case you use a custom configuration provider eg S3 you need to prefix the location with ${domibus.config.location} eg <include optional="true" file="${domibus.config.location}/domains/domain_name/domain_name-logback.xml"/> -->
+    <!-- when using file system configuration you need to replace ${catalina.home} with the actual location eg /home/tomcat -->
+    <!--<include optional="true" file="${catalina.home}/conf/domibus/domains/domain_name/domain_name-logback.xml"/>-->
+    <!-- multitenancy: end include domains config files here -->
+
+    <appender name="file" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${logdir}/domibus.log</file>
+        <!-- multitenancy: uncomment this
+        <filter class="eu.domibus.logging.DomibusLoggerDomainFilter">
+            <domain></domain>
+            <OnMismatch>DENY</OnMismatch>
+        </filter>
+        -->
+        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
+            <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>SECURITY</marker>
+                <marker>BUSINESS</marker>
+            </evaluator>
+            <onMismatch>NEUTRAL</onMismatch>
+            <onMatch>DENY</onMatch>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${logdir}/domibus-%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <maxFileSize>${HARMONY_LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${HARMONY_LOG_MAX_DAYS:-60}</maxHistory>
+            <totalSizeCap>${HARMONY_LOG_MAX_TOTAL_SIZE}</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+    <!-- Async logging: uncomment this-->
+    <!-- <appender name="DEFAULT-ASYNC-FILE" class="ch.qos.logback.classic.AsyncAppender">-->
+    <!--     <queueSize>3000</queueSize>-->
+    <!--     <discardingThreshold>0</discardingThreshold>-->
+    <!--     <appender-ref ref="file" />-->
+    <!-- </appender>-->
+
+    <appender name="error_file" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${logdir}/domibus-error.log</file>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>WARN</level>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${logdir}/domibus-error-%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <maxFileSize>${HARMONY_LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${HARMONY_LOG_MAX_DAYS:-60}</maxHistory>
+            <totalSizeCap>${HARMONY_LOG_MAX_TOTAL_SIZE}</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="security_file" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${logdir}/security.log</file>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>INFO</level>
+        </filter>
+        <!-- multitenancy: uncomment this
+        <filter class="eu.domibus.logging.DomibusLoggerDomainFilter">
+            <domain></domain>
+            <OnMismatch>DENY</OnMismatch>
+        </filter>
+        -->
+        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
+            <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>SECURITY</marker>
+            </evaluator>
+            <onMismatch>DENY</onMismatch>
+            <onMatch>NEUTRAL</onMatch>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${logdir}/security-%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <maxFileSize>${HARMONY_LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${HARMONY_LOG_MAX_DAYS:-60}</maxHistory>
+            <totalSizeCap>${HARMONY_LOG_MAX_TOTAL_SIZE}</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="business_file" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${logdir}/business.log</file>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>INFO</level>
+        </filter>
+        <!-- multitenancy: uncomment this
+        <filter class="eu.domibus.logging.DomibusLoggerDomainFilter">
+            <domain></domain>
+            <OnMismatch>DENY</OnMismatch>
+        </filter>
+        -->
+        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
+            <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>BUSINESS</marker>
+            </evaluator>
+            <onMismatch>DENY</onMismatch>
+            <onMatch>NEUTRAL</onMatch>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${logdir}/business-%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <maxFileSize>${HARMONY_LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${HARMONY_LOG_MAX_DAYS:-60}</maxHistory>
+            <totalSizeCap>${HARMONY_LOG_MAX_TOTAL_SIZE}</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="statistic_file" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${logdir}/statistic.log</file>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>INFO</level>
+        </filter>
+        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
+            <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>STATISTIC</marker>
+            </evaluator>
+            <onMismatch>DENY</onMismatch>
+            <onMatch>NEUTRAL</onMatch>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${logdir}/statistics-%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <maxFileSize>${HARMONY_LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${HARMONY_LOG_MAX_DAYS:-60}</maxHistory>
+            <totalSizeCap>${HARMONY_LOG_MAX_TOTAL_SIZE}</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${statisticsPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="stdout" class="ch.qos.logback.core.ConsoleAppender">
+        <Target>System.out</Target>
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="eu.domibus" level="${HARMONY_LOG_LEVEL:-INFO}">
+        <appender-ref ref="security_file"/>
+        <appender-ref ref="business_file"/>
+    </logger>
+
+    <logger name="eu.domibus.statistic" level="INFO" additivity="false">
+        <appender-ref ref="statistic_file"/>
+    </logger>
+
+    <!--  In order to enable logging of request/responses please change the loglevel to INFO -->
+    <logger name="org.apache.cxf" level="WARN"/>
+
+    <root level="WARN">
+        <appender-ref ref="file"/>
+        <!-- REPLACE appender-ref "file" with "DEFAULT-ASYNC-FILE" for async logging-->
+        <!-- <appender-ref ref="DEFAULT-ASYNC-FILE" />-->
+        <appender-ref ref="error_file"/>
+        <appender-ref ref="stdout"/>
+    </root>
+</configuration>

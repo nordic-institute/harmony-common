@@ -1,3 +1,6 @@
+vars:
+  component: harmony-smp
+
 inputs:
   # Tomcat
   - from: vendor:tomcat
@@ -11,49 +14,91 @@ inputs:
     into: .
     routes:
       - include:
-          - "bin/*.sh"
-          - "bin/*.jar"
-        into: /opt/harmony-smp/bin
+          - "bin/bootstrap.jar"
+          - "bin/tomcat-juli.jar"
+        into: /usr/lib/harmony-smp/tomcat/bin
       - include:
           - "lib/**"
-        into: /opt/harmony-smp/lib
+        into: /usr/lib/harmony-smp/tomcat/lib
       - include:
-          - "conf/**"
-        exclude:
-          - "conf/logging.properties"
-          - "conf/server.xml"
-          - "conf/context.xml"
-        into: /opt/harmony-smp/setup/tomcat-defaults
+          - "conf/web.xml"
+          - "conf/catalina.properties"
+        into: /usr/lib/harmony-smp/tomcat/conf
 
   # Liquibase
   - from: vendor:liquibase
     do: unpack
     include:
       - "liquibase"
+      - "LICENSE.txt"
       - "internal/lib/commons-collections4.jar"
       - "internal/lib/commons-io.jar"
       - "internal/lib/commons-lang3.jar"
       - "internal/lib/commons-text.jar"
-      - "internal/lib/h2.jar"
       - "internal/lib/liquibase-core.jar"
-      - "internal/lib/opencsv.jar"
       - "internal/lib/picocli.jar"
       - "internal/lib/snakeyaml.jar"
-    into: /opt/harmony-smp/liquibase
+    into: /usr/lib/harmony-smp/liquibase
 
   # JDBC drivers
   - from: vendor:mysqlj
     do: copy
-    into: /opt/harmony-smp/lib/mysql-connector-j.jar
+    into: /usr/lib/harmony-smp/tomcat/lib/mysql-connector-j.jar
   - from: vendor:mariadbj
     do: copy
-    into: /opt/harmony-smp/lib/mariadb-java-client.jar
+    into: /usr/lib/harmony-smp/tomcat/lib/mariadb-java-client.jar
+
+  # Database trust provider
+  - from: artifact:db-trust
+    do: copy
+    into: /usr/lib/harmony-smp/tomcat/lib/harmony-db-trust.jar
+  - from: artifact:db-trust
+    do: copy
+    into: /usr/lib/harmony-smp/liquibase/ext/harmony-db-trust.jar
+
+  # TLS store and datasource passwords read from the environment after XML parse
+  - from: artifact:tomcat-passwords
+    do: copy
+    into: /usr/lib/harmony-smp/tomcat/lib/harmony-tomcat-passwords.jar
+
+  # s6-overlay
+  - from: vendor:s6overlay:noarch
+    do: copy
+    into: /vendor-archives/s6-overlay-noarch.tar.xz
+    when: { scopes: [docker] }
+  - from: vendor:s6overlay:amd64
+    do: copy
+    into: /vendor-archives/s6-overlay-amd64.tar.xz
+    when: { scopes: [docker] }
+  - from: vendor:s6overlay:arm64
+    do: copy
+    into: /vendor-archives/s6-overlay-arm64.tar.xz
+    when: { scopes: [docker] }
 
   # Application
   - from: artifact:war
     do: unpack
     strip: 0
-    into: /opt/harmony-smp/webapps/ROOT/
+    into: /usr/lib/harmony-smp/webapps/ROOT/
+
+  # Database changelog tree, built by the component as its own artifact
+  - from: artifact:db
+    do: unpack
+    strip: 1
+    into: /usr/lib/harmony-smp/db
+
+  # Shared overlays
+  - from: project:components/shared/overlays/common
+    do: copy
+    into: /
+  - from: project:components/shared/overlays/deb
+    do: copy
+    into: /
+    when: { scopes: [deb] }
+  - from: project:components/shared/overlays/docker
+    do: copy
+    into: /
+    when: { scopes: [docker] }
 
   # Overlays
   - from: project:components/smp/overlays/common
@@ -63,15 +108,25 @@ inputs:
     do: copy
     into: /
     when: { scopes: [deb] }
+  - from: project:components/smp/overlays/docker
+    do: copy
+    into: /
+    when: { scopes: [docker] }
 
   # Deb
   - from: project:components/smp/packaging/deb/generic
     do: copy
     into: /deb
-    when: { scopes: [ deb ] }
+    when: { scopes: [deb] }
+
+  # Docker
+  - from: project:components/smp/packaging/docker
+    do: copy
+    into: /
+    when: { scopes: [docker] }
 
   # Changelog
   - from: project:CHANGELOG.md
     do: copy
     into: /usr/share/doc/harmony-smp/CHANGELOG.md
-    when: { scopes: [deb] }
+    when: { scopes: [deb, docker] }

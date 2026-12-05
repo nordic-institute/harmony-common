@@ -1,0 +1,89 @@
+#!/bin/bash
+
+[[ -n "${LIB_JVM_INCLUDED:-}" ]] && return
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "$(dirname "${BASH_SOURCE[0]}")/harmony-common" || return 1
+readonly LIB_JVM_INCLUDED=1
+
+jvm::vendor_dir() {
+  printf '/usr/share/harmony-%s' "$1"
+}
+
+jvm::default_options() {
+  local ref_jvm_default_options_vendor_file="$1"
+  local -n ref_jvm_default_options_options="$2"
+  ref_jvm_default_options_options=()
+  if [[ ! -r "${ref_jvm_default_options_vendor_file}" ]]; then
+    common::die "JVM vendor file not readable: ${ref_jvm_default_options_vendor_file}"
+  fi
+  local ref_jvm_default_options_line
+  while IFS= read -r ref_jvm_default_options_line || [[ -n "${ref_jvm_default_options_line}" ]]; do
+    [[ "${ref_jvm_default_options_line}" =~ ^[[:space:]]*(#|$) ]] && continue
+    ref_jvm_default_options_line="${ref_jvm_default_options_line#"${ref_jvm_default_options_line%%[![:space:]]*}"}"
+    ref_jvm_default_options_line="${ref_jvm_default_options_line%"${ref_jvm_default_options_line##*[![:space:]]}"}"
+    ref_jvm_default_options_options+=("${ref_jvm_default_options_line}")
+  done < "${ref_jvm_default_options_vendor_file}"
+}
+
+jvm::hook_options() {
+  local -n ref_jvm_hook_options_options="$1"
+  ref_jvm_hook_options_options=()
+  [[ -n "${HARMONY_JVM_OPTS_EXTRA:-}" ]] || return 0
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  IFS=$' \t\n' read -r -d '' -a ref_jvm_hook_options_options <<< "${HARMONY_JVM_OPTS_EXTRA}" || true
+}
+
+jvm::integration_options() {
+  local ref_jvm_integration_options_component="${1:-}" ref_jvm_integration_options_vendor_dir
+  local -n ref_jvm_integration_options_options="$2"
+  ref_jvm_integration_options_vendor_dir="$(jvm::vendor_dir "${ref_jvm_integration_options_component}")"
+  ref_jvm_integration_options_options=(
+    "-Dorg.apache.tomcat.util.digester.PROPERTY_SOURCE=org.apache.tomcat.util.digester.EnvironmentPropertySource,org.apache.tomcat.util.digester.SystemPropertySource"
+    "-Dlogback.configurationFile=${HARMONY_LOGBACK_CONFIG_PATH}"
+  )
+  if [[ "${ref_jvm_integration_options_component}" == ap ]]; then
+    # Java 21 module access required by Domibus/CXF/RMI/JMX on the AP.
+    ref_jvm_integration_options_options+=(
+      "--add-opens=java.base/java.nio=ALL-UNNAMED"
+      "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
+      "--add-opens=java.management/sun.management=ALL-UNNAMED"
+      "--add-opens=jdk.management/com.sun.management.internal=ALL-UNNAMED"
+      "--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED"
+      "-Ddomibus.config.location=${HARMONY_CONFIG_DIR}"
+      "-Ddomibus.extensions.location=${HARMONY_EXTENSION_DIR},${ref_jvm_integration_options_vendor_dir}"
+      # The distributed cache registers a JVM shutdown hook that the JVM runs
+      # in parallel with the servlet container's, terminating the cache.
+      "-Dhazelcast.shutdownhook.enabled=false"
+    )
+  elif [[ "${ref_jvm_integration_options_component}" == smp ]]; then
+    ref_jvm_integration_options_options+=(
+      "-Dsmp.log.folder=${HARMONY_LOG_DIR}"
+      # The Resource name the shipped context.xml declares: the two change
+      # together.
+      "-Dsmp.datasource.jndi=java:comp/env/jdbc/harmony-smp"
+    )
+  else
+    common::die "jvm::integration_options: unknown component '${ref_jvm_integration_options_component}'"
+  fi
+}
+
+jvm::launch() {
+  local ref_jvm_launch_component="${1:-}" ref_jvm_launch_java="${2:-}"
+  if [[ -z "${ref_jvm_launch_component}" || -z "${ref_jvm_launch_java}" || -z "${3:-}" ]]; then
+    common::die "jvm::launch: missing component, java executable or platform array argument"
+  fi
+  local -n ref_jvm_launch_platform="$3"
+  local -a ref_jvm_launch_defaults ref_jvm_launch_hook ref_jvm_launch_integration
+  local ref_jvm_launch_vendor_file
+  ref_jvm_launch_vendor_file="$(jvm::vendor_dir "${ref_jvm_launch_component}")/jvm.options"
+  jvm::default_options "${ref_jvm_launch_vendor_file}" ref_jvm_launch_defaults
+  jvm::hook_options ref_jvm_launch_hook
+  jvm::integration_options "${ref_jvm_launch_component}" ref_jvm_launch_integration
+  exec "${ref_jvm_launch_java}" \
+    "${ref_jvm_launch_defaults[@]}" \
+    "${ref_jvm_launch_hook[@]}" \
+    "${ref_jvm_launch_integration[@]}" \
+    "${ref_jvm_launch_platform[@]}" \
+    org.apache.catalina.startup.Bootstrap start
+}

@@ -1,375 +1,235 @@
 #!/bin/bash
+
+set -Eeo pipefail
+
+# Source confmodule before `set -u`: debconf's confmodule is not nounset-safe.
+# shellcheck disable=SC1091 # dpkg's debconf confmodule exists only on the target host, no repo copy to follow
 . /usr/share/debconf/confmodule
 
-set -euo pipefail
+set -u
+trap 'db_stop 2>/dev/null || true' EXIT
 
-SUCCESS=false
-DROPDBONERROR=false
+readonly COMMON_STAGE="harmony-smp"
 
-HARMONY_HOME="/opt/harmony-smp"
-HARMONY_BASE="/etc/harmony-smp"
+# shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+source "/usr/lib/harmony-smp/lib/harmony-deb" || exit 1
 
-SERVER_XML="${HARMONY_BASE}/tomcat-conf/server.xml"
-SET_ENV="${HARMONY_HOME}/bin/setenv.sh"
+trap common::report_errexit ERR
 
-log() { echo "harmony-smp: $*" >&2; }
-warn() { log "WARNING: $*"; }
-error() { log "ERROR: $*"; }
+DB_CLIENT="$(common::db_client_command sql)" || exit 1
+DB_ADMIN="$(common::db_client_command admin)" || exit 1
+readonly DB_CLIENT DB_ADMIN
 
-# shellcheck disable=SC2317
-cleanup() {
-  db_stop
-  if [ ! "$SUCCESS" = true ]; then
-    error "Installation failed"
-    if [[ "$DROPDBONERROR" = true && "$DB_HOST" = localhost ]]; then
-      mysql -e "DROP SCHEMA $DB_SCHEMA; DROP USER $DB_USER@localhost"
+apply_debconf_answers() {
+  apply_debconf() {
+    local writer="$1" template="$2" key="$3"
+    db_get "${template}"
+    local answer="${RET:-}"
+    [[ -n "${answer}" ]] || return 0
+    case "${writer}" in
+      compare)
+        local template_default
+        db_metaget "${template}" default
+        template_default="${RET:-}"
+        deb::dropin_if_differs "${key}" "${answer}" "${template_default}"
+        ;;
+      *)
+        "${writer}" "${key}" "${answer}"
+        ;;
+    esac
+  }
+
+  apply_debconf deb::set_dropin harmony-smp/serverdn  HARMONY_TLS_CERT_DN
+  apply_debconf deb::set_dropin harmony-smp/serversan HARMONY_TLS_CERT_SAN
+  apply_debconf deb::set_dropin harmony-smp/securitydn HARMONY_IDENTITY_CERT_DN
+
+  apply_debconf compare    harmony-smp/database-type     HARMONY_DB_TYPE
+  apply_debconf compare    harmony-smp/database-host     HARMONY_DB_HOST
+  apply_debconf compare    harmony-smp/database-port     HARMONY_DB_PORT
+  apply_debconf compare    harmony-smp/database-schema   HARMONY_DB_SCHEMA
+  apply_debconf compare    harmony-smp/database-user     HARMONY_DB_USER
+  apply_debconf deb::set_secret harmony-smp/database-password HARMONY_DB_PASSWORD
+
+  local db_host
+  deb::effective_db_value db_host HARMONY_DB_HOST harmony-smp/database-host
+  deb::settle_db_tls_rows "${db_host}"
+
+  apply_debconf compare harmony-smp/tomcatport HARMONY_SERVER_PORT
+}
+
+restrict_sensitive_conffiles() {
+  local -a files=(
+    /etc/harmony-smp/tomcat/server.xml
+    /etc/harmony-smp/tomcat/context.xml
+  )
+
+  chown root:harmony-smp "${files[@]}"
+  chmod 0640 "${files[@]}"
+}
+
+deb::setup_local_db_user() {
+  local schema="$1" user="$2" password="$3" client="$4"
+
+  deb::validate_db_identifier "${schema}"
+  deb::validate_db_identifier "${user}"
+
+  local password_escaped
+  password_escaped="$(deb::escape_db_string "${password}")" || return 1
+
+  "${client}" >&2 <<SQL
+CREATE USER IF NOT EXISTS '${user}'@'localhost';
+ALTER USER '${user}'@'localhost' IDENTIFIED BY '${password_escaped}';
+GRANT ALL ON \`${schema}\`.* TO '${user}'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+}
+
+# debconf keeps password answers in cleartext in
+# /var/cache/debconf/passwords.dat until package purge.
+reset_password_answers() {
+  local template
+  for template in harmony-smp/adminpassword harmony-smp/database-password; do
+    db_reset "${template}"
+  done
+}
+
+apply_database() {
+  local is_fresh="$1" is_reconf="${2:-false}"
+
+  deb::refuse_db_tls_payloads_in_dropins HARMONY_DB_TLS_CA_B64
+
+  local db_type db_host db_port db_schema db_user
+  deb::effective_db_value db_type   HARMONY_DB_TYPE   harmony-smp/database-type
+  deb::effective_db_value db_host   HARMONY_DB_HOST   harmony-smp/database-host
+  deb::effective_db_value db_port   HARMONY_DB_PORT   harmony-smp/database-port
+  deb::effective_db_value db_schema HARMONY_DB_SCHEMA harmony-smp/database-schema
+  deb::effective_db_value db_user   HARMONY_DB_USER   harmony-smp/database-user
+
+  local db_tls_mode db_tls_ca_path
+  db_tls_mode="$(deb::config_or_empty HARMONY_DB_TLS_MODE)" || exit 1
+  db_tls_ca_path="$(deb::config_or_empty HARMONY_DB_TLS_CA_PATH)" || exit 1
+
+  if [[ "${is_fresh}" == true ]]; then
+    if [[ "${db_host}" == "localhost" ]]; then
+      local detected_local_type
+      detected_local_type="$(deb::detect_local_db_type "${DB_CLIENT}")" || return 1
+      db_metaget harmony-smp/database-type default
+      deb::record_detected_db_type harmony-smp/database-type HARMONY_DB_TYPE "${detected_local_type}" "${RET:-}"
+      db_type="${detected_local_type}"
+      deb::generate_missing_secret HARMONY_DB_PASSWORD "database"
+    fi
+    deb::collect_admin_answers
+  fi
+
+  local db_password db_password_file
+  deb::get_secret HARMONY_DB_PASSWORD db_password
+  db_password_file="$(deb::credential_file HARMONY_DB_PASSWORD)"
+  [[ -n "${db_password}" ]] \
+    || common::die "HARMONY_DB_PASSWORD is empty. On a remote database the operator must supply it via debconf, preseed, or by writing it into ${db_password_file}."
+
+  if [[ "${is_reconf}" != true ]]; then
+    if [[ "${is_fresh}" == true && "${db_host}" == "localhost" ]]; then
+      deb::setup_local_db "${db_schema}" "${db_user}" "${db_password}" "${db_type}" "${DB_CLIENT}" "${DB_ADMIN}"
+    fi
+
+    deb::wait_for_database "${db_host}" "${db_port}" "${db_user}"
+
+    common::log INFO "Applying database migrations..."
+
+    if ! HARMONY_DB_PASSWORD="${db_password}" \
+    harmony-database \
+      --mode liquibase \
+      --stage "${COMMON_STAGE}" \
+      --indent-output \
+      --db-type "${db_type}" \
+      --db-host "${db_host}" \
+      --db-port "${db_port}" \
+      --db-schema "${db_schema}" \
+      --db-user "${db_user}" \
+      --db-tls-mode "${db_tls_mode}" \
+      --db-tls-ca-path "${db_tls_ca_path}" \
+      -- update >&2; then
+      common::log ERROR "The database migration failed. Correct the cause named above, then run dpkg --configure -a."
+      exit 1
     fi
   fi
 }
-trap cleanup EXIT
 
-case "$1" in
- configure)
+configure_package() {
+  local old_version="${1:-}"
 
-  db_get harmony-smp/serverdn
-  SERVERDN="$RET"
-  db_get harmony-smp/integratewithsml
-  INTEGRATESML="$RET"
-  if [ ! "$INTEGRATESML" = true ]; then
-    INTEGRATESML=false
-  fi
-  db_get harmony-smp/smlurl
-  SMLURL="$RET"
-  db_get harmony-smp/smpurl
-  SMPURL="$RET"
-  db_get harmony-smp/smpip
-  SMPIP="$RET"
-  db_get harmony-smp/tomcatport
-  TOMCATPORT="$RET"
-
-  db_get harmony-smp/jdbc-url || true
-  JDBC_URL="${RET:-jdbc:mysql://localhost:3306/harmony_smp}"
-  db_get harmony-smp/database-schema || true
-  DB_SCHEMA="${RET:-harmony_smp}"
-  db_get harmony-smp/database-user || true
-  DB_USER="${RET:-harmony_smp}"
-  db_get harmony-smp/database-password || true
-  DB_PASSWORD="${RET}"
-  db_get harmony-smp/database-host || true
-  DB_HOST="${RET:-localhost}"
-
-  AUSER=""
-  HASHEDPASSWORD=""
-  HOST_FQDN="$(hostname -f 2>/dev/null || hostname)"
-
-  backup_file() {
-    local file="$1"
-
-    local timestamp
-    timestamp="$(date +%Y%m%d%H%M%S)"
-
-    local backup="${file}.bak.${timestamp}"
-    cp -a "$file" "$backup"
-
-    echo "$backup"
-  }
-
-  normalize_dname() {
-    local dname="$1"
-
-    if [[ -z "${dname// }" ]]; then
-      echo "CN=$HOST_FQDN"
-      return
-    fi
-
-    if [[ "$dname" != *"="* ]]; then
-      echo "CN=$dname"
-      return
-    fi
-
-    echo "$dname"
-  }
-
-  gen_keypair() {
-    local alias="$1"
-    local keystore="$2"
-    local storepass="$3"
-    local keypass="$4"
-    local dname="$5"
-
-    keypair_run_keytool() {
-      local dn="$1"
-      keytool -genkeypair -keyalg RSA -alias "$alias" \
-        -keystore "$keystore" -storetype PKCS12 -storepass "$storepass" \
-        -keypass "$keypass" -validity 333 -keysize 3072 -dname "$dn" 2>/dev/null
-    }
-
-    if ! keypair_run_keytool "$dname"; then
-      warn "Invalid server DN '$dname'. Falling back to CN=$HOST_FQDN"
-      keypair_run_keytool "CN=$HOST_FQDN"
-    fi
-  }
-
-  if [[ "$DB_HOST" = localhost ]]; then
-    SCHEMA_EXISTS=$(mysql -s -N -e "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='$DB_SCHEMA'");
-
-    if [ -z "$SCHEMA_EXISTS" ]; then
-      echo "Creating database schema $DB_SCHEMA" >&2
-
-      DB_PASSWORD=${DB_PASSWORD:-$(openssl rand -base64 12)}
-
-      mysql -e \
-        "create schema $DB_SCHEMA; \
-        alter schema $DB_SCHEMA charset=utf8mb4 collate=utf8mb4_bin; \
-        create user if not exists $DB_USER@localhost; \
-        alter user $DB_USER@localhost identified by '$DB_PASSWORD'; \
-        grant all on $DB_SCHEMA.* to $DB_USER@localhost;" 1>&2
-
-      DROPDBONERROR=true
-    fi
-  fi
-
-  echo "Apply Liquibase migrations"  >&2
-
-  if [[ -z $DB_USER || -z $DB_PASSWORD ]]; then
-    echo 'Existing database credentials not found' >&2
-    exit 1
-  fi
-
-  db_get harmony-smp/adminuser
-  AUSER="$RET"
-  db_get harmony-smp/adminpassword
-  APASSWORD="$RET"
-  HASHEDPASSWORD=$(java -cp "/opt/harmony-smp/webapps/ROOT/WEB-INF/lib/*" \
-    eu.europa.ec.edelivery.smp.utils.BCryptPasswordHash "$APASSWORD")
-
-  env -i \
-    LIQUIBASE_COMMAND_URL="$JDBC_URL" \
-    LIQUIBASE_COMMAND_USERNAME="$DB_USER" \
-    LIQUIBASE_COMMAND_PASSWORD="${DB_PASSWORD//\\/\\\\}" \
-    LIQUIBASE_COMMAND_DRIVER="com.mysql.cj.jdbc.Driver" \
-    LIQUIBASE_CLASSPATH="/opt/harmony-smp/lib/mysql-connector-j.jar" \
-    LIQUIBASE_ANALYTICS_ENABLED=false \
-    LIQUIBASE_SHOW_BANNER=false \
-    LIQUIBASE_SQL_SHOW_SQL_WARNINGS=false \
-    "/opt/harmony-smp/liquibase/liquibase" \
-      --changelog-file=/opt/harmony-smp/db/db.changelog.xml \
-      update \
-      -DadminUser="$AUSER" \
-      -DadminPassword="$HASHEDPASSWORD" \
-      2>&1 | sed 's/^/    /' >&2
-
-  mkdir -p /etc/harmony-smp/tomcat-conf
-  mkdir -p /var/opt/harmony-smp/work
-  mkdir -p /var/opt/harmony-smp/temp
-  mkdir -p /run/harmony-smp
-  mkdir -p /var/tmp/harmony-smp
-
-  if [ ! -f "$SERVER_XML" ]; then
-    cp /opt/harmony-smp/setup/context.xml.template /etc/harmony-smp/tomcat-conf/
-
-    for config_file in web.xml catalina.properties logging.properties; do
-      if [[ -f /opt/harmony-smp/setup/tomcat-defaults/$config_file ]]; then
-        cp /opt/harmony-smp/setup/tomcat-defaults/$config_file /etc/harmony-smp/tomcat-conf/$config_file
-        chmod 640 /etc/harmony-smp/tomcat-conf/$config_file
-      fi
-    done
-
-    rm -f /etc/harmony-smp/*.p12
-
-    SERVERDN="$(normalize_dname "$SERVERDN")"
-
-    KEYSTOREPASS=$(openssl rand -base64 12)
-    gen_keypair "selfsigned" "/etc/harmony-smp/smp-keystore.p12" "$KEYSTOREPASS" "$KEYSTOREPASS" "$SERVERDN"
-
-    TRUSTSTOREPASS=$(openssl rand -base64 12)
-    keytool -genkeypair -keyalg RSA -alias mock \
-      -keystore /etc/harmony-smp/smp-truststore.p12 -storetype PKCS12 -storepass "$TRUSTSTOREPASS" \
-      -keypass "$TRUSTSTOREPASS" -dname "CN=mock" 2>/dev/null
-    keytool -delete -alias mock \
-      -keystore /etc/harmony-smp/smp-truststore.p12 -storepass "$TRUSTSTOREPASS" 2>/dev/null
-
-    TLSKEYPASS=$(openssl rand -base64 12)
-    gen_keypair "selfsigned" "/etc/harmony-smp/tls-keystore.p12" "$TLSKEYPASS" "$TLSKEYPASS" "$SERVERDN"
-
-    TLSTRUSTSTOREPASS=$(openssl rand -base64 12)
-    keytool -export -alias selfsigned -file /etc/harmony-smp/selfsigned.cer \
-        -keystore /etc/harmony-smp/tls-keystore.p12 -storepass "$TLSKEYPASS" 2>/dev/null
-    keytool -import -noprompt -alias selfsigned -file /etc/harmony-smp/selfsigned.cer \
-        -keystore /etc/harmony-smp/tls-truststore.p12 -storepass "$TLSTRUSTSTOREPASS" 2>/dev/null
-    rm -f /etc/harmony-smp/selfsigned.cer
-
-    env -i \
-      tls_keystore_password="$TLSKEYPASS" \
-      tls_truststore_password="$TLSTRUSTSTOREPASS" \
-      tomcat_port="$TOMCATPORT" \
-      envsubst </opt/harmony-smp/setup/server.xml.template >$SERVER_XML
-
-    env -i dbuser="$DB_USER" dbpassword="$DB_PASSWORD" jdbcurl="$JDBC_URL" \
-      envsubst </opt/harmony-smp/setup/context.xml.template >/etc/harmony-smp/tomcat-conf/context.xml
-
-    env -i \
-      tls_truststore_password="$TLSTRUSTSTOREPASS" \
-      envsubst '$tls_truststore_password' </opt/harmony-smp/setup/setenv.sh.template >"$SET_ENV"
-
-    chmod +x "$SET_ENV"
-
-    cat >/etc/harmony-smp/smp.init.properties <<EOF
-# Initial configuration
-
-smp.keystore.filename=smp-keystore.p12
-smp.keystore.password={DEC}{$KEYSTOREPASS}
-smp.keystore.type=PKCS12
-
-smp.truststore.filename=smp-truststore.p12
-smp.truststore.password={DEC}{$TRUSTSTOREPASS}
-smp.truststore.type=PKCS12
-
-contextPath.output=true
-
-bdmsl.integration.enabled=$INTEGRATESML
-EOF
-
-    if [[ $INTEGRATESML = "true" ]]; then
-      cat >>/etc/harmony-smp/smp.init.properties <<EOF
-bdmsl.integration.url=$SMLURL
-bdmsl.integration.tls.disableCNCheck=false
-bdmsl.integration.logical.address=$SMPURL
-bdmsl.integration.physical.address=$SMPIP
-bdmsl.integration.tls.serverSubjectRegex=
-EOF
-    fi
+  local is_fresh=false is_reconf=false
+  local installed_version
+  installed_version="$(dpkg-query -W -f='${Version}' harmony-smp 2>/dev/null)" || true
+  if [[ -z "${old_version}" ]]; then
+    is_fresh=true
+    common::log INFO "Starting fresh installation."
+  elif [[ "${old_version}" == "${installed_version}" ]]; then
+    is_reconf=true
+    common::log INFO "Starting reconfiguration."
   else
-    if dpkg --compare-versions "$2" lt "2.3.0"; then
-      backup="$(backup_file "$SERVER_XML")"
-      tmp="$(mktemp)"
-
-      log "Migrating server.xml Tomcat 9 format to Tomcat 10 (backup: $backup)"
-
-      fail_restore() {
-        warn "$1 Restoring backup."
-        cp -a "$backup" "$SERVER_XML" || true
-        rm -f "$tmp" || true
-        return 1
-      }
-
-      XSL_221_TO_230="/opt/harmony-smp/tomcat/migrations/221-to-230-sslhostconfig-and-host.xsl"
-      if ! xmlstarlet tr "$XSL_221_TO_230" "$SERVER_XML" >"$tmp"; then
-        fail_restore "XSLT transform failed."
-      else
-        xmlstarlet fo "$tmp" >"$tmp.fmt" && mv -f "$tmp.fmt" "$tmp" || true
-      fi
-
-      if ! xmlstarlet val "$tmp" >/dev/null; then
-        fail_restore "XML validation failed after migration."
-      fi
-
-      if ! cp -f "$tmp" "$SERVER_XML"; then
-        fail_restore "Failed to write migrated $SERVER_XML."
-      fi
-
-      rm -f "$tmp" || true
-      log "Migration applied successfully"
-    fi
-
-    xmlstarlet edit --pf --inplace \
-      --update "/Context/Resource/@username" --value "$DB_USER" \
-      --update "/Context/Resource/@password" --value "$DB_PASSWORD" \
-      --update "/Context/Resource/@url" --value "$JDBC_URL" \
-      /etc/harmony-smp/tomcat-conf/context.xml
-
-    xmlstarlet edit --pf --inplace \
-      --update '(//Connector[@SSLEnabled="true"]/@port)[1]' --value "$TOMCATPORT" \
-      "$SERVER_XML"
+    common::log INFO "Starting upgrade from version ${old_version}."
   fi
 
-  HARMONY_HOME=${HARMONY_HOME:-/opt/harmony-smp}
-  if [[ ! -f /etc/harmony-smp/smp.config.properties ]]; then
-    if [[ -f ${HARMONY_HOME}/setup/smp.config.properties.template ]]; then
-      cp "${HARMONY_HOME}"/setup/smp.config.properties.template /etc/harmony-smp/smp.config.properties
-      chmod 640 /etc/harmony-smp/smp.config.properties
-      log "Created /etc/harmony-smp/smp.config.properties from template"
-    fi
+  # The service account's sysusers.d declaration is applied by the generated
+  # systemd-sysusers snippet, which runs before this function is called.
+  deb::assert_service_user
+
+  deb::settle_java_runtime
+
+  local migration_pending=false
+  [[ ! -f "${DEB_MIGRATION_MARKER_FILE}" ]] || migration_pending=true
+
+  if [[ "${migration_pending}" == true ]]
+  then
+    # shellcheck source=components/smp/overlays/deb/usr/lib/harmony-smp/migrations/migration-to-3.0.0
+    source "/usr/lib/harmony-smp/migrations/migration-to-3.0.0" || exit 1
+    migration_3_0_0_adapter::prepare_package
   fi
 
-  DROPDBONERROR=false
-  db_reset harmony-smp/adminpassword
-  db_reset harmony-smp/database-password
-  DB_PASSWORD=
+  [[ "${is_fresh}" == true || -f "${DEB_DROPIN_HARMONY_FILE}" ]] || common::die "Required file not found: ${DEB_DROPIN_HARMONY_FILE}"
+  deb::prepare_file "${DEB_DROPIN_HARMONY_FILE}" root:root 0644 022 "${DEB_DROPIN_HARMONY_HEADER}"
 
-  if dpkg --compare-versions "$2" lt-nl "2.3.0"; then
-    sed -i -E '\|^export CLASSPATH=/etc/harmony-smp.*|d' "$SET_ENV" || true
-    JAVA_HOME_PATH=$(update-java-alternatives -l | grep -m1 java-1.21 | head -n 1 | tr -s " " | cut -d " " -f 3) || true
+  apply_debconf_answers
+  restrict_sensitive_conffiles
 
-    if [[ -z "${JAVA_HOME_PATH:-}" ]] && command -v java >/dev/null 2>&1; then
-      JAVA_HOME_PATH="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
-    fi
+  if [[ "${migration_pending}" == false ]]; then
+    apply_database "${is_fresh}" "${is_reconf}"
+  fi
 
-    if [[ -n "${JAVA_HOME_PATH:-}" ]]; then
-      if grep -q '^export JAVA_HOME=' "$SET_ENV"; then
-        sed -i -E "s|^export JAVA_HOME=.*|export JAVA_HOME=\"$JAVA_HOME_PATH\"|" "$SET_ENV"
-      else
-        echo "export JAVA_HOME=\"$JAVA_HOME_PATH\"" >>"$SET_ENV"
-      fi
+  reset_password_answers
+
+  db_stop || true
+  systemctl daemon-reload 2>/dev/null || true
+
+  if [[ "${is_fresh}" == true ]]; then
+    systemctl enable harmony-smp 2>/dev/null || true
+    common::log INFO "Installation complete. Start the service with: systemctl start harmony-smp"
+  elif [[ "${migration_pending}" == true ]]; then
+    common::log WARN "A ${DEB_PACKAGE} 2.x configuration is pending migration. The database stage and the service start were skipped. Run sudo /usr/lib/${DEB_PACKAGE}/bin/harmony-migrate."
+  elif systemctl is-enabled harmony-smp >/dev/null 2>&1; then
+    if systemctl restart harmony-smp; then
+      common::log INFO "Service restarted."
     else
-      warn "Java 21 not found. JAVA_HOME not updated"
+      local restart_status=$?
+      common::log WARN "The service did not restart: systemctl restart harmony-smp ended with status ${restart_status}. The package is configured. Read journalctl -u harmony-smp, fix the cause and run systemctl restart harmony-smp."
     fi
   fi
+}
 
-  # Make sure the administrative user exists
-  if ! getent passwd harmony-smp > /dev/null; then
-    adduser --system --quiet --no-create-home --shell /usr/sbin/nologin --group --gecos "Harmony user" harmony-smp
-  fi
+#DEBHELPER#
 
-  # check validity of user and group
-  if [ "$(id -u harmony-smp)" -eq 0 ]; then
-    echo "The Harmony SMP system user 'harmony-smp' must not have uid 0 (root).Please fix this and reinstall this package." >&2
-    exit 1
-  fi
-  if [ "$(id -g harmony-smp)" -eq 0 ]; then
-    echo "The Harmony SMP system user 'harmony-smp' must not have root as primary group. Please fix this and reinstall this package." >&2
-    exit 1
-  fi
+case "${1:-}" in
+  configure)
+    configure_package "${2:-}"
+    ;;
 
-  mkdir -p /opt/harmony-smp/temp
+  abort-upgrade|abort-remove|abort-deconfigure)
+    db_stop || true
+    systemctl daemon-reload 2>/dev/null || true
+    ;;
 
-  chown -R harmony-smp:harmony-smp /opt/harmony-smp
-  chmod -R u=Xrw,g=Xr,o=X /opt/harmony-smp
-
-  chown -R harmony-smp:harmony-smp /var/opt/harmony-smp
-  chmod -R u=Xrw,g=Xr,o=X /var/opt/harmony-smp
-
-  chown -R harmony-smp:harmony-smp /run/harmony-smp
-  chmod 0750 /run/harmony-smp
-
-  chown -R harmony-smp:harmony-smp /var/tmp/harmony-smp
-  chmod 0750 /var/tmp/harmony-smp
-
-  # nicer log directory permissions
-  mkdir -p /var/log/harmony-smp
-  chmod 1770 /var/log/harmony-smp
-  chown harmony-smp:adm /var/log/harmony-smp
-
-  # config folder permissions
-  chown -R harmony-smp:harmony-smp /etc/harmony-smp
-  chmod -R u=Xrw,g=Xr,o=X /etc/harmony-smp
-
-  systemctl daemon-reload || warn "systemctl daemon-reload failed"
-
-  if [ "$(systemctl is-enabled harmony-smp)" = "enabled" ]; then
-    systemctl start harmony-smp
-  fi
-
-  SUCCESS=true
- ;;
-
- abort-upgrade|abort-remove|abort-deconfigure)
- ;;
-
- *)
-    log "postinst called with unknown argument \`$1'" >&2
-    exit 1
- ;;
+  *)
+    common::die "postinst called with unknown argument '${1:-}'"
+    ;;
 esac
-
-exit 0

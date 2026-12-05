@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<configuration>
+    <!-- pattern definition -->
+    <property name="encoderPattern" value="%d{ISO8601} [%X{smp_user}] [%X{smp_session_id}] [%X{smp_request_id}] [%thread] %5p %c{1}:%L - %m%n" scope="global"/>
+    <property name="consolePattern" value="%d{ISO8601} [%X{smp_user}] [%X{smp_session_id}] [%X{smp_request_id}] [%thread] %5p %c{1}:%L - %m%n" scope="global"/>
+    <property name="logdir" value="${HARMONY_LOG_DIR:-/var/log/harmony-smp}" />
+
+    <appender name="file" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${logdir}/harmony-smp.log</file>
+        <filter class="ch.qos.logback.core.filter.EvaluatorFilter">
+            <evaluator class="ch.qos.logback.classic.boolex.OnMarkerEvaluator">
+                <marker>SECURITY</marker>
+                <marker>BUSINESS</marker>
+            </evaluator>
+            <onMismatch>NEUTRAL</onMismatch>
+            <onMatch>DENY</onMatch>
+        </filter>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <!-- rollover daily -->
+            <fileNamePattern>${logdir}/harmony-smp-%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+            <!-- each file capped by HARMONY_LOG_MAX_FILE_SIZE, history retained for HARMONY_LOG_MAX_DAYS days, total capped by HARMONY_LOG_MAX_TOTAL_SIZE -->
+            <maxFileSize>${HARMONY_LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${HARMONY_LOG_MAX_DAYS:-60}</maxHistory>
+            <totalSizeCap>${HARMONY_LOG_MAX_TOTAL_SIZE}</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="stdout" class="ch.qos.logback.core.ConsoleAppender">
+        <Target>System.out</Target>
+        <encoder>
+            <pattern>${consolePattern}</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="eu.europa.ec.edelivery" level="${HARMONY_LOG_LEVEL:-INFO}" />
+    <logger name="eu.europa.ec.smp" level="${HARMONY_LOG_LEVEL:-INFO}" />
+    <logger name="eu.europa.ec.springboot.smp" level="${HARMONY_LOG_LEVEL:-INFO}" />
+    <logger name="org.springframework.security.cas" level="INFO" />
+
+    <root level="WARN">
+        <appender-ref ref="file"/>
+        <appender-ref ref="stdout"/>
+    </root>
+</configuration>

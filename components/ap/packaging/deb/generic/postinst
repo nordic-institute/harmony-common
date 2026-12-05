@@ -1,437 +1,395 @@
 #!/bin/bash
+
+set -Eeo pipefail
+
+# Source confmodule before `set -u`: debconf's confmodule is not nounset-safe.
+# shellcheck disable=SC1091 # dpkg's debconf confmodule exists only on the target host, no repo copy to follow
 . /usr/share/debconf/confmodule
 
-set -euo pipefail
+set -u
+trap 'db_stop 2>/dev/null || true' EXIT
 
-SUCCESS=false
-DROPDBONERROR=false
-DROPCONFIGONERROR=false
-HARMONY_HOME=/opt/harmony-ap
+readonly COMMON_STAGE="harmony-ap"
 
-log() { echo "harmony-ap: $*" >&2; }
-warn() { log "WARNING: $*"; }
-error() { log "ERROR: $*"; }
+# shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+source "/usr/lib/harmony-ap/lib/harmony-deb" || exit 1
 
-# shellcheck disable=SC2317
-cleanup() {
-  if [ ! "$SUCCESS" = true ]; then
-    error "Installation failed"
-    if [ "$DROPCONFIGONERROR" = true ]; then
-      rm -f /etc/harmony-ap/*.p12
-      rm -f /etc/harmony-ap/domibus.properties
-    fi
-    if [ "$DROPDBONERROR" = true ]; then
-      mysql -e "DROP SCHEMA $DB_SCHEMA; DROP USER '$DB_USER'@localhost" >&2
-    fi;
-  fi
-}
+trap common::report_errexit ERR
 
-set_prop_raw() {
-  local prop="$1"
-  local value="${2:-}"
-  crudini --set /etc/harmony-ap/domibus.properties "" "$prop" "$value"
-}
+DB_CLIENT="$(common::db_client_command sql)" || exit 1
+DB_ADMIN="$(common::db_client_command admin)" || exit 1
+readonly DB_CLIENT DB_ADMIN
 
-set_prop() {
-  local prop="$1"
-  local value="${2:-}"
-  # escape \ -> \\ (required by java property file syntax)
-  value="${value//\\/\\\\}"
-  # escape Spring ${property} placeholders: $ -> ${:$}
-  value="${value//\$\{/\$\{:\$\}\{}"
-  set_prop_raw "$prop" "$value"
-}
+apply_debconf_answers() {
+  apply_debconf() {
+    local writer="$1" template="$2" key="$3"
+    db_get "${template}"
+    local answer="${RET:-}"
+    [[ -n "${answer}" ]] || return 0
+    case "${writer}" in
+      compare)
+        local template_default
+        db_metaget "${template}" default
+        template_default="${RET:-}"
+        deb::dropin_if_differs "${key}" "${answer}" "${template_default}"
+        ;;
+      *)
+        "${writer}" "${key}" "${answer}"
+        ;;
+    esac
+  }
 
-get_prop() {
-  local prop="$1"
-  local default="${2:-}"
-  local value
-  value=$(crudini --get /etc/harmony-ap/domibus.properties "" "$prop" 2>/dev/null)
-  # Unescape: \\ -> \, ${:$} -> $
-  value="${value//\\\\/\\}"
-  value="${value//\$\{:\$\}\{/\$\{}"
-  echo "${value:-$default}"
-}
+  apply_debconf compare harmony-ap/partyname HARMONY_IDENTITY_KEY_ALIAS
 
-get_tomcat_prop() {
-  local default="${2:-}"
-  local value
-  value=$(xmlstarlet sel -t -v "//Connector[@SSLEnabled=\"true\"]/@$1" "/etc/harmony-ap/tomcat-conf/server.xml" 2>/dev/null)
-  echo "${value:-$default}";
-}
+  apply_debconf deb::set_dropin harmony-ap/securitydn HARMONY_IDENTITY_CERT_DN
+  apply_debconf deb::set_dropin harmony-ap/serverdn   HARMONY_TLS_CERT_DN
+  apply_debconf deb::set_dropin harmony-ap/serversan  HARMONY_TLS_CERT_SAN
 
-delete_prop() {
-  local prop="$1";
-  sed --in-place --regexp-extended "/^\s*${prop}\s*=.*/d" /etc/harmony-ap/domibus.properties
-}
+  apply_debconf compare    harmony-ap/database-type     HARMONY_DB_TYPE
+  apply_debconf compare    harmony-ap/database-host     HARMONY_DB_HOST
+  apply_debconf compare    harmony-ap/database-port     HARMONY_DB_PORT
+  apply_debconf compare    harmony-ap/database-schema   HARMONY_DB_SCHEMA
+  apply_debconf compare    harmony-ap/database-user     HARMONY_DB_USER
+  apply_debconf deb::set_secret harmony-ap/database-password HARMONY_DB_PASSWORD
 
-rename_prop() {
-  local old="$1";
-  local new="$2";
-  sed --in-place --regexp-extended "s/^\s*${old}\s*=\s*(.*)$/${new}=\1/" /etc/harmony-ap/domibus.properties
-}
-
-case "$1" in
- configure)
-  trap cleanup EXIT
-
-  if [[ -n $2 && -f /etc/harmony-ap/domibus.properties ]] && dpkg --compare-versions "$2" lt "2.0.0"; then
-    # Migrate old properties on upgrade
-    set_prop 'domibus.entityManagerFactory.jpaProperty.hibernate.dialect' 'org.hibernate.dialect.MySQL8Dialect'
-
-    if [[ "$(get_prop 'domibus.database.serverName' 'localhost')" == "localhost" ]]; then
-      set_prop_raw 'domibus.datasource.url' 'jdbc:mysql://${domibus.database.serverName}:${domibus.database.port}/${domibus.database.schema}?sslMode=disabled&allowPublicKeyRetrieval=true&useLegacyDatetimeCode=false&serverTimezone=UTC'
-    else
-      jdbcUrl="$(get_prop 'domibus.datasource.url')"
-      set_prop_raw 'domibus.datasource.url' "$jdbcUrl&useLegacyDatetimeCode=false&serverTimezone=UTC"
-      warn "Please verify that '$(get_prop 'domibus.datasource.url')' is correct"
-    fi
-
-    set_prop 'domibus.entityManagerFactory.jpaProperty.hibernate.connection.driver_class' 'com.mysql.cj.jdbc.Driver'
-
-    rename_prop 'domibus\.datasource\.minPoolSize' 'domibus.datasource.minimumIdle'
-
-    if [[ "$(get_prop 'domibus.datasource.maxLifetime')" == "30" ]]; then
-      set_prop 'domibus.datasource.maxLifetime' '1800'
-    fi
-
-    delete_prop 'domibus\.datasource\.xa.*'
-    delete_prop 'domibus\.jms\.queue\.ui\.replication'
-    delete_prop 'domibus\.ui\.replication.\enabled.*'
-    delete_prop 'domibus\.entityManagerFactory\.jpaProperty\.hibernate\.transaction\.factory_class'
-    delete_prop 'domibus\.entityManagerFactory\.jpaProperty\.hibernate\.transaction\.jta\.platform'
-    delete_prop 'com\.atomikos\..*'
-
-    if [[ "$(get_prop 'domibus.dynamicdiscovery.client.specification')" == "PEPPOL" ]]; then
-      rename_prop 'domibus\.dynamicdiscovery\.partyid\.type' 'domibus.dynamicdiscovery.peppolclient.partyid.type'
-      rename_prop 'domibus\.dynamicdiscovery\.partyid\.responder\.role' 'domibus.dynamicdiscovery.peppolclient.partyid.responder.role'
-    else
-      rename_prop 'domibus\.dynamicdiscovery\.partyid\.type' 'domibus.dynamicdiscovery.oasisclient.partyid.responder.role'
-      rename_prop 'domibus\.dynamicdiscovery\.partyid\.responder\.role' 'domibus.dynamicdiscovery.oasisclient.partyid.responder.role'
-    fi
-
-    set_prop 'domibus.passwordPolicy.defaultUser.create' 'false'
-
-    # fix startup.sh ("source" does not work with sh)
-    sed -i "/source \/opt\/harmony-ap\/bin\/setjavahome.sh/d" /opt/harmony-ap/bin/startup.sh
-  fi
-
-  if [[ -n $2 && -f /etc/harmony-ap/domibus.properties ]] && dpkg --compare-versions "$2" lt "2.2.1"; then
-    set_prop 'domibus.payload.decompression.validation.active' 'false'
-  fi
-
-  db_get harmony-ap/adminuser
-  ADMIN_USER="$RET"
-  db_get harmony-ap/adminpassword
-  ADMIN_PASSWORD="$RET"
-  db_get harmony-ap/partyname
-  PARTY_NAME="$RET"
-  db_get harmony-ap/serverdn
-  SERVER_DN="$RET"
-  db_get harmony-ap/serversan
-  SERVER_SAN="$RET"
-  db_get harmony-ap/securitydn
-  SECURITY_DN="${RET:-$SERVER_DN}"
-  db_get harmony-ap/tomcatport
-  TOMCAT_PORT="${RET:-8443}"
-
-  db_get harmony-ap/smlzone
-  SML_ZONE="${RET}"
-
-  db_get harmony-ap/usedynamicdiscovery
-  USE_DYNAMIC_DISCOVERY="${RET:-$(get_prop domibus.dynamicdiscovery.useDynamicDiscovery false)}"
-
-  if [ ! "$USE_DYNAMIC_DISCOVERY" = true ]; then
-    USE_DYNAMIC_DISCOVERY=false
+  db_get harmony-ap/scheduler-separate-db
+  if [[ "${RET:-false}" == true ]]; then
+    apply_debconf deb::set_dropin harmony-ap/scheduler-database-type     HARMONY_SCHEDULER_DB_TYPE
+    apply_debconf deb::set_dropin harmony-ap/scheduler-database-host     HARMONY_SCHEDULER_DB_HOST
+    apply_debconf deb::set_dropin harmony-ap/scheduler-database-port     HARMONY_SCHEDULER_DB_PORT
+    apply_debconf deb::set_dropin harmony-ap/scheduler-database-schema   HARMONY_SCHEDULER_DB_SCHEMA
+    apply_debconf deb::set_dropin harmony-ap/scheduler-database-user     HARMONY_SCHEDULER_DB_USER
+    apply_debconf deb::set_secret harmony-ap/scheduler-database-password HARMONY_SCHEDULER_DB_PASSWORD
   else
-    SML_ZONE="${SML_ZONE:-$(get_prop 'domibus.smlzone')}"
-  fi
-
-  db_get harmony-ap/database-schema
-  DB_SCHEMA="${RET:-$(get_prop 'domibus.database.schema' 'harmony_ap')}"
-  db_get harmony-ap/database-host
-  DB_HOST="${RET:-$(get_prop 'domibus.database.serverName' 'localhost')}"
-  db_get harmony-ap/database-port
-  DB_PORT="${RET:-$(get_prop 'domibus.database.port' '3306')}"
-  db_get harmony-ap/database-user
-  DB_USER="${RET:-$(get_prop 'domibus.datasource.user')}"
-  db_get harmony-ap/database-password
-  DB_PASSWORD="${RET:-$(get_prop 'domibus.datasource.password')}"
-  db_stop
-
-  if [[ "$DB_HOST" = "localhost" ]]; then
-
-    if [[ ! -f /etc/harmony-ap/.mysql_tzinfo ]]; then
-      mysql_tzinfo_to_sql /usr/share/zoneinfo | mysql -u root mysql >&2
-      systemctl restart mysql
-      mysqladmin -w -s -u root ping &>/dev/null
-      touch /etc/harmony-ap/.mysql_tzinfo
-    fi
-
-    SCHEMA_EXISTS=$(mysql -w -s -N -e "show schemas like '$DB_SCHEMA'");
-    if [ -z "$SCHEMA_EXISTS" ]; then
-      DROPDBONERROR=true
-      log "Creating database schema $DB_SCHEMA" >&2
-
-      DB_USER=${DB_USER:-harmony_ap}
-      DB_PASSWORD=${DB_PASSWORD:-$(openssl rand -base64 12)}
-
-      echo "\
-CREATE SCHEMA $DB_SCHEMA;
-ALTER SCHEMA $DB_SCHEMA charset=utf8mb4 collate=utf8mb4_bin;
-CREATE USER IF NOT EXISTS '$DB_USER'@localhost;
-ALTER USER '$DB_USER'@localhost IDENTIFIED BY '$DB_PASSWORD';
-GRANT ALL ON $DB_SCHEMA.* TO '$DB_USER'@localhost;" | mysql >&2
-    fi
-    # required (at least) for upgrade from 1.4
-    mysql -s -e "GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO '$DB_USER'@'localhost';" >&2
-  fi
-
-  if [[ -z $DB_USER || -z $DB_PASSWORD ]]; then
-    error 'Database credentials not found'
-    exit 1
-  fi
-
-  if [[ "$DB_HOST" != "localhost" ]]; then
-    log "Waiting for database $DB_HOST:$DB_PORT to become available...."
-    count=0
-    wait_count=60;
-    while ((count++ < wait_count)) && ! mysqladmin status -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" &> /tmp/mysql-status; do
-      sleep 1;
+    local sched_key
+    for sched_key in HARMONY_SCHEDULER_DB_TYPE HARMONY_SCHEDULER_DB_HOST \
+                     HARMONY_SCHEDULER_DB_PORT HARMONY_SCHEDULER_DB_SCHEMA \
+                     HARMONY_SCHEDULER_DB_USER; do
+      deb::clear_dropin "${sched_key}"
     done
-
-    if ((count>=wait_count)); then
-      warn "Unable to determine database status:"
-      sed 's/^/    /' /tmp/mysql-status >&2
-    fi
+    deb::clear_secret HARMONY_SCHEDULER_DB_PASSWORD
   fi
 
-  log "Applying database migrations..."
-  URL="jdbc:mysql://$DB_HOST:$DB_PORT/$DB_SCHEMA"
-  HASHEDPASSWORD=$(java -cp "/opt/harmony-ap/webapps/ROOT/WEB-INF/lib/*" eu.domibus.api.util.BCryptPasswordHash "$ADMIN_PASSWORD")
+  local db_host
+  deb::effective_db_value db_host HARMONY_DB_HOST harmony-ap/database-host
+  deb::settle_db_tls_rows "${db_host}" HARMONY_SCHEDULER_DB_HOST HARMONY_SCHEDULER_DB_URL HARMONY_SCHEDULER_DB_TLS_MODE
 
-  env -i \
-    LIQUIBASE_COMMAND_URL="$URL" \
-    LIQUIBASE_COMMAND_USERNAME="$DB_USER" \
-    LIQUIBASE_COMMAND_PASSWORD="${DB_PASSWORD//\\/\\\\}" \
-    LIQUIBASE_COMMAND_DRIVER="com.mysql.cj.jdbc.Driver" \
-    LIQUIBASE_CLASSPATH="/opt/harmony-ap/lib/mysql-connector-j.jar" \
-    LIQUIBASE_ANALYTICS_ENABLED=false \
-    LIQUIBASE_SHOW_BANNER=false \
-    LIQUIBASE_SQL_SHOW_SQL_WARNINGS=false \
-    "/opt/harmony-ap/liquibase/liquibase" \
-      --changelog-file=/opt/harmony-ap/db/db.changelog.xml \
-      update \
-      -DADMIN_USERNAME="$ADMIN_USER" \
-      -DADMIN_PASSWORD_HASH="$HASHEDPASSWORD" \
-      2>&1 | sed 's/^/    /' >&2
+  apply_debconf compare harmony-ap/tomcatport HARMONY_SERVER_PORT
+}
 
-  if [[ "$DB_HOST" = "localhost" ]]; then
-    mysql -s -e "REVOKE SYSTEM_VARIABLES_ADMIN ON *.* FROM '$DB_USER'@'localhost';" >&2
+restrict_sensitive_conffiles() {
+  local -a files=(
+    /etc/harmony-ap/tomcat/server.xml
+    /etc/harmony-ap/activemq.xml
+  )
+
+  chown root:harmony-ap "${files[@]}"
+  chmod 0640 "${files[@]}"
+}
+
+link_default_policies() {
+  local src="/usr/share/harmony-ap/policies"
+  local dest="/etc/harmony-ap/policies"
+
+  common::link_directory_defaults "${src}" "${dest}" "default policy"
+
+  chown root:harmony-ap "${dest}"
+  find "${dest}" -type f ! -type l -exec chmod 0640 {} +
+}
+
+grant_local_db_schema() {
+  local schema="$1" user="$2" client="$3"
+
+  deb::validate_db_identifier "${schema}"
+  deb::validate_db_identifier "${user}"
+
+  "${client}" >&2 <<SQL
+GRANT ALL ON \`${schema}\`.* TO '${user}'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+}
+
+deb::setup_local_db_user() {
+  local schema="$1" user="$2" password="$3" client="$4"
+
+  deb::validate_db_identifier "${user}"
+
+  local password_escaped
+  password_escaped="$(deb::escape_db_string "${password}")" || return 1
+
+  "${client}" >&2 <<SQL || return 1
+CREATE USER IF NOT EXISTS '${user}'@'localhost';
+ALTER USER '${user}'@'localhost' IDENTIFIED BY '${password_escaped}';
+SQL
+
+  grant_local_db_schema "${schema}" "${user}" "${client}"
+}
+
+# debconf keeps password answers in cleartext in
+# /var/cache/debconf/passwords.dat until package purge.
+reset_password_answers() {
+  local template
+  for template in harmony-ap/adminpassword harmony-ap/database-password \
+                  harmony-ap/scheduler-database-password; do
+    db_reset "${template}"
+  done
+}
+
+apply_database() {
+  local is_fresh="$1" is_reconf="${2:-false}"
+
+  deb::refuse_db_tls_payloads_in_dropins HARMONY_DB_TLS_CA_B64 HARMONY_SCHEDULER_DB_TLS_CA_B64
+
+  local db_type db_host db_port db_schema db_user
+  deb::effective_db_value db_type   HARMONY_DB_TYPE   harmony-ap/database-type
+  deb::effective_db_value db_host   HARMONY_DB_HOST   harmony-ap/database-host
+  deb::effective_db_value db_port   HARMONY_DB_PORT   harmony-ap/database-port
+  deb::effective_db_value db_schema HARMONY_DB_SCHEMA harmony-ap/database-schema
+  deb::effective_db_value db_user   HARMONY_DB_USER   harmony-ap/database-user
+
+  local db_tls_mode db_tls_ca_path
+  db_tls_mode="$(deb::config_or_empty HARMONY_DB_TLS_MODE)" || exit 1
+  db_tls_ca_path="$(deb::config_or_empty HARMONY_DB_TLS_CA_PATH)" || exit 1
+
+  local sched_split=false
+  local sched_same_identity=false
+  local sched_type="" sched_host="" sched_port="" sched_schema="" sched_user=""
+  local sched_tls_mode="" sched_tls_ca_path="" sched_password=""
+
+  sched_tls_mode="$(deb::config_or_empty HARMONY_SCHEDULER_DB_TLS_MODE)" || exit 1
+  sched_tls_ca_path="$(deb::config_or_empty HARMONY_SCHEDULER_DB_TLS_CA_PATH)" || exit 1
+  [[ -n "${sched_tls_mode}" ]] || sched_tls_mode="${db_tls_mode}"
+  [[ -n "${sched_tls_ca_path}" ]] || sched_tls_ca_path="${db_tls_ca_path}"
+
+  local configured_sched_host
+  configured_sched_host="$(deb::config_or_empty HARMONY_SCHEDULER_DB_HOST)" || exit 1
+  if [[ -n "${configured_sched_host}" ]]; then
+    sched_split=true
+    sched_type="$(deb::config_or_empty HARMONY_SCHEDULER_DB_TYPE)" || exit 1
+    sched_host="$(deb::config_or_empty HARMONY_SCHEDULER_DB_HOST)" || exit 1
+    sched_port="$(deb::config_or_empty HARMONY_SCHEDULER_DB_PORT)" || exit 1
+    sched_schema="$(deb::config_or_empty HARMONY_SCHEDULER_DB_SCHEMA)" || exit 1
+    sched_user="$(deb::config_or_empty HARMONY_SCHEDULER_DB_USER)" || exit 1
   fi
 
-  if [ ! -f /etc/harmony-ap/domibus.properties ]; then
-    log "Creating configuration..."
-    DROPCONFIGONERROR=true
-
-    PARTY_NAME="${PARTY_NAME:-selfsigned}"
-    SERVER_FQDN="${SERVER_FQDN:-$(hostname -f)}"
-    SERVER_DN="${SERVER_DN:-CN=$SERVER_FQDN}"
-    SERVER_SAN="${SERVER_SAN:-DNS:$SERVER_FQDN}"
-    SECURITY_DN="${SECURITY_DN:-CN=$PARTY_NAME}"
-
-    SECURITY_KEYSTORE_PASSWORD="$(get_prop 'domibus.security.keystore.password' "$(openssl rand -base64 12)")"
-    SECURITY_TRUSTSTORE_PASSWORD="$(get_prop 'domibus.security.truststore.password' "$(openssl rand -base64 12)")"
-
-    TLS_KEYSTORE_PASSWORD="$(get_tomcat_prop 'keystorePass' "$(openssl rand -base64 12)")"
-    TLS_KEYSTORE_ALIAS="$(get_tomcat_prop 'keyAlias' "$PARTY_NAME")"
-    TLS_TRUSTSTORE_PASSWORD="$(get_tomcat_prop 'trustStorePass' "$(openssl rand -base64 12)")"
-
-    mkdir /etc/harmony-ap/certs
-    if [[ ! -f /etc/harmony-ap/ap-keystore.p12 ]]; then
-      keytool -storetype pkcs12 -genkeypair -keyalg RSA -alias "$PARTY_NAME" \
-        -keystore /etc/harmony-ap/ap-keystore.p12 -storepass "$SECURITY_KEYSTORE_PASSWORD" \
-        -keypass "$SECURITY_KEYSTORE_PASSWORD" -validity 333 -keysize 3072 \
-        -dname "$SECURITY_DN" 2>/dev/null
-
-      keytool -export -alias "$PARTY_NAME" -keystore /etc/harmony-ap/ap-keystore.p12 -storepass "$SECURITY_KEYSTORE_PASSWORD" \
-        -file "/etc/harmony-ap/certs/security-${PARTY_NAME}.cer" &>/dev/null
+  if [[ "${is_fresh}" == true ]]; then
+    local detected_local_type=""
+    if [[ "${db_host}" == "localhost" ]] \
+       || [[ "${sched_split}" == true && "${sched_host}" == "localhost" ]]; then
+      detected_local_type="$(deb::detect_local_db_type "${DB_CLIENT}")" || return 1
     fi
-
-    if [[ ! -f /etc/harmony-ap/ap-truststore.p12 ]]; then
-      keytool -storetype pkcs12 -genkeypair -alias mock -keystore /etc/harmony-ap/ap-truststore.p12 \
-        -storepass "$SECURITY_TRUSTSTORE_PASSWORD" \
-        -keypass "$SECURITY_TRUSTSTORE_PASSWORD" -dname "CN=mock" 2>/dev/null
-      keytool -delete -alias mock -keystore /etc/harmony-ap/ap-truststore.p12 -storepass "$SECURITY_TRUSTSTORE_PASSWORD" 2>/dev/null
+    if [[ "${db_host}" == "localhost" ]]; then
+      db_metaget harmony-ap/database-type default
+      deb::record_detected_db_type harmony-ap/database-type HARMONY_DB_TYPE "${detected_local_type}" "${RET:-}"
+      db_type="${detected_local_type}"
+      deb::generate_missing_secret HARMONY_DB_PASSWORD "database"
     fi
-
-    if [[ ! -f /etc/harmony-ap/tls-keystore.p12 ]]; then
-      keytool -storetype pkcs12 -genkeypair -keyalg RSA -alias "$PARTY_NAME" \
-        -keystore "/etc/harmony-ap/tls-keystore.p12" -storepass "$TLS_KEYSTORE_PASSWORD" \
-        -validity 333 -keysize 3072 -dname "$SERVER_DN" \
-        -ext "SAN=$SERVER_SAN" 2>/dev/null
-
-      keytool -export -alias "$PARTY_NAME" \
-        -keystore "/etc/harmony-ap/tls-keystore.p12" -storepass "$TLS_KEYSTORE_PASSWORD" \
-        -file "/etc/harmony-ap/certs/tls-${PARTY_NAME}.cer" &>/dev/null
+    if [[ "${sched_split}" == true && "${sched_host}" == "localhost" ]]; then
+      deb::record_detected_db_type harmony-ap/scheduler-database-type HARMONY_SCHEDULER_DB_TYPE \
+        "${detected_local_type}" "${db_type}"
+      sched_type="${detected_local_type}"
     fi
-
-    if [[ ! -f /etc/harmony-ap/tls-truststore.p12 ]]; then
-      keytool -export -alias "$PARTY_NAME" \
-        -keystore "/etc/harmony-ap/tls-keystore.p12" \
-        -storepass "$TLS_KEYSTORE_PASSWORD" 2>/dev/null \
-      | keytool -import -noprompt -alias "$PARTY_NAME" \
-        -keystore /etc/harmony-ap/tls-truststore.p12 \
-        -storetype pkcs12 \
-        -storepass "$TLS_TRUSTSTORE_PASSWORD" 2>/dev/null
-    fi
-
-    cp -n ${HARMONY_HOME}/setup/domibus.properties.template /etc/harmony-ap/domibus.properties
-    chmod 640 /etc/harmony-ap/domibus.properties
-
-    mkdir -p /etc/harmony-ap/tomcat-conf
-    cp -n ${HARMONY_HOME}/setup/tomcat-defaults/web.xml /etc/harmony-ap/tomcat-conf/web.xml
-    cp -n ${HARMONY_HOME}/setup/tomcat-defaults/catalina.properties /etc/harmony-ap/tomcat-conf/catalina.properties
-    cp -n ${HARMONY_HOME}/setup/tomcat-defaults/logging.properties /etc/harmony-ap/tomcat-conf/logging.properties
-    chmod 640 /etc/harmony-ap/tomcat-conf/web.xml
-    chmod 640 /etc/harmony-ap/tomcat-conf/catalina.properties
-    chmod 640 /etc/harmony-ap/tomcat-conf/logging.properties
-
-    cp -n ${HARMONY_HOME}/setup/server.xml.template /etc/harmony-ap/tomcat-conf/server.xml
-    chmod 640 /etc/harmony-ap/tomcat-conf/server.xml
-
-    cp -n ${HARMONY_HOME}/setup/clientauthentication.xml.template /etc/harmony-ap/clientauthentication.xml
-    chmod 640 /etc/harmony-ap/clientauthentication.xml
-
-    if [[ ! -f /etc/harmony-ap/internal/activemq.xml ]]; then
-      mkdir -p /etc/harmony-ap/internal
-      cp ${HARMONY_HOME}/setup/activemq.xml /etc/harmony-ap/internal/activemq.xml
-      chmod 640 /etc/harmony-ap/internal/activemq.xml
-      log "Created /etc/harmony-ap/internal/activemq.xml from defaults"
-    fi
-
-    if [[ ! -f /etc/harmony-ap/logback.xml ]]; then
-      cp ${HARMONY_HOME}/setup/logback.xml /etc/harmony-ap/logback.xml
-      chmod 640 /etc/harmony-ap/logback.xml
-      log "Created /etc/harmony-ap/logback.xml from defaults"
-    fi
-
-    if [[ ! -d /etc/harmony-ap/policies || -z "$(ls -A /etc/harmony-ap/policies 2>/dev/null)" ]]; then
-      log "Setting up policy files in /etc/harmony-ap/policies/..."
-      mkdir -p /etc/harmony-ap/policies
-      for policy_file in /opt/harmony-ap/policies/*.xml; do
-        if [[ -f "$policy_file" ]]; then
-          filename=$(basename "$policy_file")
-          cp -n "$policy_file" "/etc/harmony-ap/policies/$filename"
-        fi
-      done
-      chmod 640 /etc/harmony-ap/policies/*.xml 2>/dev/null || true
-      log "  Policy files installed"
-    fi
-
-    env -i \
-      tls_truststore_password="$TLS_TRUSTSTORE_PASSWORD" \
-      envsubst '$tls_truststore_password' </opt/harmony-ap/setup/setenv.sh.template >/opt/harmony-ap/bin/setenv.sh
-    chmod +x /opt/harmony-ap/bin/setenv.sh
-
-    xmlstarlet edit --pf --inplace \
-      --update '//Connector[@SSLEnabled="true"]/@port' --value "$TOMCAT_PORT" \
-      --update '//Connector[@SSLEnabled="true"]/@keystorePass' --value "$TLS_KEYSTORE_PASSWORD" \
-      --update '//Connector[@SSLEnabled="true"]/@keyAlias' --value "$TLS_KEYSTORE_ALIAS" \
-      --update '//Connector[@SSLEnabled="true"]/@truststorePass' --value "$TLS_TRUSTSTORE_PASSWORD" \
-      /etc/harmony-ap/tomcat-conf/server.xml
-
-    xmlstarlet edit --pf --inplace \
-      -N s='http://cxf.apache.org/configuration/security' \
-      --update '//s:trustManagers/s:keyStore/@password' --value "$TLS_TRUSTSTORE_PASSWORD" \
-      --update '//s:keyManagers/s:keyStore/@password' --value "$TLS_KEYSTORE_PASSWORD" \
-      /etc/harmony-ap/clientauthentication.xml
-
-    set_prop domibus.security.keystore.password     "$SECURITY_KEYSTORE_PASSWORD"
-    set_prop domibus.security.key.private.alias     "$PARTY_NAME"
-    set_prop domibus.security.key.private.password  "$SECURITY_KEYSTORE_PASSWORD"
-    set_prop domibus.security.truststore.password   "$SECURITY_TRUSTSTORE_PASSWORD"
-
-    if [[ "$DB_HOST" == "localhost" ]]; then
-      # disable encryption when using a local database
-      set_prop_raw 'domibus.datasource.url' \
-        'jdbc:mysql://${domibus.database.serverName}:${domibus.database.port}/${domibus.database.schema}?sslMode=disabled&useLegacyDatetimeCode=false&serverTimezone=UTC'
-    fi
-  fi
-  # always set updateable properties
-  [[ -n $DB_HOST     ]] && set_prop 'domibus.database.serverName' "$DB_HOST"
-  [[ -n $DB_PORT     ]] && set_prop 'domibus.database.port'       "$DB_PORT"
-  [[ -n $DB_SCHEMA   ]] && set_prop 'domibus.database.schema'     "$DB_SCHEMA"
-  [[ -n $DB_USER     ]] && set_prop 'domibus.datasource.user'     "$DB_USER"
-  [[ -n $DB_PASSWORD ]] && set_prop 'domibus.datasource.password' "$DB_PASSWORD"
-  [[ -n $SML_ZONE    ]] && set_prop 'domibus.smlzone'             "$SML_ZONE"
-  [[ -n $USE_DYNAMIC_DISCOVERY ]] && set_prop 'domibus.dynamicdiscovery.useDynamicDiscovery' "$USE_DYNAMIC_DISCOVERY"
-
-  DROPCONFIGONERROR=false
-  DROPDBONERROR=false
-
-  # Check if the setenv.sh script loads the setjavahome.sh script and update if needed
-  if [ -f /opt/harmony-ap/bin/setjavahome.sh ] && ! grep -Fq "/opt/harmony-ap/bin/setjavahome.sh" /opt/harmony-ap/bin/setenv.sh; then
-    sed -i '1a . /opt/harmony-ap/bin/setjavahome.sh' /opt/harmony-ap/bin/setenv.sh
+    deb::collect_admin_answers
   fi
 
-  if [ -d /opt/harmony-ap/work ]; then
-    # move work directory to a new location
-    mkdir -p /var/opt/harmony-ap
-    sed -i \
-      's|-Ddomibus.work.location=/opt/harmony-ap/work|-Ddomibus.work.location=/var/opt/harmony-ap/work|' \
-      /opt/harmony-ap/bin/setenv.sh
-    if ! grep -Fq 'workDir="/var/opt/harmony-ap/tomcat"' /etc/harmony-ap/tomcat-conf/server.xml; then
-      sed -i -E 's|(<Host name="localhost")|\1 workDir="/var/opt/harmony-ap/tomcat"|' /etc/harmony-ap/tomcat-conf/server.xml
+  local db_password db_password_file
+  deb::get_secret HARMONY_DB_PASSWORD db_password
+  db_password_file="$(deb::credential_file HARMONY_DB_PASSWORD)"
+  [[ -n "${db_password}" ]] \
+    || common::die "HARMONY_DB_PASSWORD is empty. On a remote database the operator must supply it via debconf, preseed, or by writing it into ${db_password_file}."
+
+  if [[ "${sched_split}" == true ]]; then
+    : "${sched_type:=${db_type}}"
+    : "${sched_port:=${db_port}}"
+    : "${sched_schema:=${db_schema}}"
+    : "${sched_user:=${db_user}}"
+
+    [[ "${sched_user}" == "${db_user}" && "${sched_host}" == "${db_host}" ]] \
+      && sched_same_identity=true
+
+    local sched_password_file
+    sched_password_file="$(deb::credential_file HARMONY_SCHEDULER_DB_PASSWORD)"
+    if [[ "${sched_same_identity}" == true ]]; then
+      local pinned_sched_password
+      deb::get_secret HARMONY_SCHEDULER_DB_PASSWORD pinned_sched_password
+      if [[ -n "${pinned_sched_password}" && "${pinned_sched_password}" != "${db_password}" ]]; then
+        common::die "HARMONY_SCHEDULER_DB_PASSWORD does not match the AP database password. The scheduler shares the AP database identity '${sched_user}'@'${sched_host}', and a single identity cannot hold two passwords. Either clear the scheduler password, both its debconf answer and ${sched_password_file}, so Harmony inherits the AP password, or use a distinct user or host for the scheduler."
+      fi
+      sched_password="${db_password}"
+    else
+      if [[ "${is_fresh}" == true && "${sched_host}" == "localhost" ]]; then
+        deb::generate_missing_secret HARMONY_SCHEDULER_DB_PASSWORD "scheduler database"
+      fi
+      deb::get_secret HARMONY_SCHEDULER_DB_PASSWORD sched_password
+      [[ -n "${sched_password}" ]] \
+        || common::die "HARMONY_SCHEDULER_DB_PASSWORD is empty. The scheduler runs against database identity '${sched_user}'@'${sched_host}' which differs from the AP identity. Set it via debconf, preseed, or by writing it into ${sched_password_file}."
     fi
-    mv /opt/harmony-ap/work /var/opt/harmony-ap/
+
   fi
 
-  if [[ -n $2 ]] && dpkg --compare-versions "$2" lt "2.2.0"; then
-    xmlstarlet edit --pf --inplace \
-      --update '//Host[@appBase="webapps"]/@appBase' --value "/opt/harmony-ap/webapps" \
-      /etc/harmony-ap/tomcat-conf/server.xml
+  if [[ "${is_reconf}" == true && "${sched_split}" == true ]]; then
+    local sched_command
+    printf -v sched_command '%q ' \
+      /usr/lib/harmony-ap/bin/harmony-database \
+      --mode liquibase \
+      --stage harmony-ap \
+      --db-type "${sched_type}" \
+      --db-host "${sched_host}" \
+      --db-port "${sched_port}" \
+      --db-schema "${sched_schema}" \
+      --db-user "${sched_user}" \
+      --db-tls-mode "${sched_tls_mode}" \
+      --db-tls-ca-path "${sched_tls_ca_path}" \
+      --changelog-file db.changelog-scheduler.xml \
+      -- update
+    common::log INFO "Reconfiguration does not provision databases. If the scheduler database is not provisioned yet:"
+    common::log INFO "  1. Create schema '${sched_schema}' with access for '${sched_user}'@'${sched_host}'."
+    common::log INFO "  2. Run the scheduler migration (supply the scheduler database password in HARMONY_DB_PASSWORD):"
+    common::log INFO "     HARMONY_DB_PASSWORD='...' ${sched_command% }"
+    common::log INFO "  3. Restart the service: systemctl restart harmony-ap"
   fi
 
-  mkdir -m 0750 -p /run/harmony-ap /var/tmp/harmony-ap /var/opt/harmony-ap/work /var/opt/harmony-ap/tomcat
-  chown -R harmony-ap:harmony-ap /run/harmony-ap /var/tmp/harmony-ap /var/opt/harmony-ap
-  chmod -R -x,u=rwX,g=rX,o= /var/opt/harmony-ap
+  if [[ "${is_reconf}" != true ]]; then
+    if [[ "${is_fresh}" == true && "${db_host}" == "localhost" ]]; then
+      deb::setup_local_db "${db_schema}" "${db_user}" "${db_password}" "${db_type}" "${DB_CLIENT}" "${DB_ADMIN}"
+    fi
+    if [[ "${is_fresh}" == true && "${sched_split}" == true \
+       && "${sched_host}" == "localhost" ]]; then
+      if [[ "${sched_same_identity}" == true ]]; then
+        deb::create_local_db_schema "${sched_schema}" "${DB_CLIENT}"
+        grant_local_db_schema "${sched_schema}" "${sched_user}" "${DB_CLIENT}"
+      else
+        deb::setup_local_db "${sched_schema}" "${sched_user}" "${sched_password}" "${sched_type}" "${DB_CLIENT}" "${DB_ADMIN}"
+      fi
+    fi
 
-  # fix app folder permissions
-  chown -R root:harmony-ap /opt/harmony-ap
-  chmod -R -x,u=rwX,g=rX,o=X /opt/harmony-ap
-  chmod  ug+x /opt/harmony-ap/bin/*.sh
+    deb::wait_for_database "${db_host}" "${db_port}" "${db_user}"
+    if [[ "${sched_split}" == true ]] \
+       && [[ "${sched_host}:${sched_port}:${sched_schema}" != "${db_host}:${db_port}:${db_schema}" ]]; then
+      deb::wait_for_database "${sched_host}" "${sched_port}" "${sched_user}"
+    fi
 
-  # nicer log directory permissions
-  mkdir -p /var/log/harmony-ap
-  chmod 1770 /var/log/harmony-ap
-  chown harmony-ap:adm /var/log/harmony-ap
+    common::log INFO "Applying database migrations..."
 
-  # config folder needs to be writable by harmony-ap
-  chown -R harmony-ap:harmony-ap /etc/harmony-ap
-  chmod -R -x,u=rwX,g=rX,o=X /etc/harmony-ap
-  chown -R root:harmony-ap \
-    /etc/harmony-ap/tomcat-conf \
-    /etc/harmony-ap/plugins/lib
+    if ! HARMONY_DB_PASSWORD="${db_password}" \
+    harmony-database \
+      --mode liquibase \
+      --stage "${COMMON_STAGE}" \
+      --indent-output \
+      --db-type "${db_type}" \
+      --db-host "${db_host}" \
+      --db-port "${db_port}" \
+      --db-schema "${db_schema}" \
+      --db-user "${db_user}" \
+      --db-tls-mode "${db_tls_mode}" \
+      --db-tls-ca-path "${db_tls_ca_path}" \
+      -- update >&2; then
+      common::log ERROR "The database migration failed. Correct the cause named above, then run dpkg --configure -a."
+      exit 1
+    fi
 
-  # reload service configuration
-  systemctl daemon-reload
+    local sched_run_type="${sched_type:-${db_type}}"
+    local sched_run_host="${sched_host:-${db_host}}"
+    local sched_run_port="${sched_port:-${db_port}}"
+    local sched_run_schema="${sched_schema:-${db_schema}}"
+    local sched_run_user="${sched_user:-${db_user}}"
+    local sched_run_tls_mode="${sched_tls_mode}"
+    local sched_run_tls_ca_path="${sched_tls_ca_path}"
+    local sched_run_password="${sched_password:-${db_password}}"
+    HARMONY_DB_PASSWORD="${sched_run_password}" \
+    harmony-database \
+      --mode liquibase \
+      --stage "${COMMON_STAGE}" \
+      --indent-output \
+      --db-type "${sched_run_type}" \
+      --db-host "${sched_run_host}" \
+      --db-port "${sched_run_port}" \
+      --db-schema "${sched_run_schema}" \
+      --db-user "${sched_run_user}" \
+      --db-tls-mode "${sched_run_tls_mode}" \
+      --db-tls-ca-path "${sched_run_tls_ca_path}" \
+      --changelog-file db.changelog-scheduler.xml \
+      -- update >&2
+  fi
+}
 
-  if [ "$(systemctl is-enabled harmony-ap)" = "enabled" ]; then
-    systemctl start harmony-ap 2>/dev/null || true
+configure_package() {
+  local old_version="${1:-}"
+
+  local is_fresh=false is_reconf=false
+  local installed_version
+  installed_version="$(dpkg-query -W -f='${Version}' harmony-ap 2>/dev/null)" || true
+  if [[ -z "${old_version}" ]]; then
+    is_fresh=true
+    common::log INFO "Starting fresh installation."
+  elif [[ "${old_version}" == "${installed_version}" ]]; then
+    is_reconf=true
+    common::log INFO "Starting reconfiguration."
+  else
+    common::log INFO "Starting upgrade from version ${old_version}."
   fi
 
-  log "Success."
-  SUCCESS=true
- ;;
+  # The service account's sysusers.d declaration is applied by the generated
+  # systemd-sysusers snippet, which runs before this function is called.
+  deb::assert_service_user
 
- abort-upgrade|abort-remove|abort-deconfigure)
- ;;
+  deb::settle_java_runtime
 
- *)
-  echo "postinst called with unknown argument '$1'" >&2
-  exit 1
- ;;
+  local migration_pending=false
+  [[ ! -f "${DEB_MIGRATION_MARKER_FILE}" ]] || migration_pending=true
+
+  if [[ "${migration_pending}" == true ]]
+  then
+    # shellcheck source=components/ap/overlays/deb/usr/lib/harmony-ap/migrations/migration-to-3.0.0
+    source "/usr/lib/harmony-ap/migrations/migration-to-3.0.0" || exit 1
+    migration_3_0_0_adapter::prepare_package
+  fi
+
+  [[ "${is_fresh}" == true || -f "${DEB_DROPIN_HARMONY_FILE}" ]] || common::die "Required file not found: ${DEB_DROPIN_HARMONY_FILE}"
+  deb::prepare_file "${DEB_DROPIN_HARMONY_FILE}" root:root 0644 022 "${DEB_DROPIN_HARMONY_HEADER}"
+
+  apply_debconf_answers
+  restrict_sensitive_conffiles
+
+  link_default_policies
+
+  if [[ "${migration_pending}" == false ]]; then
+    apply_database "${is_fresh}" "${is_reconf}"
+  fi
+
+  reset_password_answers
+
+  db_stop || true
+  systemctl daemon-reload 2>/dev/null || true
+
+  if [[ "${is_fresh}" == true ]]; then
+    systemctl enable harmony-ap 2>/dev/null || true
+    common::log INFO "Installation complete. Start the service with: systemctl start harmony-ap"
+  elif [[ "${migration_pending}" == true ]]; then
+    common::log WARN "A ${DEB_PACKAGE} 2.x configuration is pending migration. The database stage and the service start were skipped. Run sudo /usr/lib/${DEB_PACKAGE}/bin/harmony-migrate."
+  elif systemctl is-enabled harmony-ap >/dev/null 2>&1; then
+    if systemctl restart harmony-ap; then
+      common::log INFO "Service restarted."
+    else
+      local restart_status=$?
+      common::log WARN "The service did not restart: systemctl restart harmony-ap ended with status ${restart_status}. The package is configured. Read journalctl -u harmony-ap, fix the cause and run systemctl restart harmony-ap."
+    fi
+  fi
+}
+
+#DEBHELPER#
+
+case "${1:-}" in
+  configure)
+    configure_package "${2:-}"
+    ;;
+
+  abort-upgrade|abort-remove|abort-deconfigure)
+    db_stop || true
+    systemctl daemon-reload 2>/dev/null || true
+    ;;
+
+  *)
+    common::die "postinst called with unknown argument '${1:-}'"
+    ;;
 esac
-
-exit 0

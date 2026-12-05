@@ -1,5 +1,84 @@
 #!/bin/bash
 
-if [ "$1" = "upgrade" ]; then
+set -euo pipefail
+
+readonly PACKAGE="harmony-smp"
+readonly UPGRADE_MIN_VERSION="2.0.0"
+
+log()  { echo "${PACKAGE}: $*" >&2; }
+die()  { echo "${PACKAGE}: ERROR: $*" >&2; exit 1; }
+
+validate_upgrade_version() {
+  local old_version="$1"
+
+  if dpkg --compare-versions "${old_version}" lt "${UPGRADE_MIN_VERSION}"; then
+    die "Upgrade from version ${old_version} is not supported. Upgrade first to ${UPGRADE_MIN_VERSION} or later."
+  fi
+}
+
+prepare_migration_to_300() {
   systemctl stop harmony-smp 2>/dev/null || true
-fi
+
+  local backup_dir="/var/backups/harmony-smp/3.0.0"
+  if [[ -d "${backup_dir}" ]]; then
+    local suffix=1
+    while [[ -d "${backup_dir}.${suffix}" ]]; do
+      (( suffix++ ))
+    done
+    backup_dir="${backup_dir}.${suffix}"
+  fi
+  install -d -m 0700 /var/backups/harmony-smp
+  install -d -m 0700 "${backup_dir}"
+
+  if [[ -d /etc/harmony-smp ]]; then
+    mkdir -p "${backup_dir}/etc/harmony-smp"
+    cp -rp /etc/harmony-smp/. "${backup_dir}/etc/harmony-smp/"
+  fi
+
+  if [[ -d /opt/harmony-smp/setup ]]; then
+    mkdir -p "${backup_dir}/opt/harmony-smp/setup"
+    cp -rp /opt/harmony-smp/setup/. "${backup_dir}/opt/harmony-smp/setup/"
+  fi
+
+  if [[ -f /opt/harmony-smp/bin/setenv.sh ]]; then
+    mkdir -p "${backup_dir}/opt/harmony-smp/bin"
+    cp -p /opt/harmony-smp/bin/setenv.sh "${backup_dir}/opt/harmony-smp/bin/"
+  fi
+
+  if [[ -f /opt/harmony-smp/webapps/ROOT/WEB-INF/classes/logback.xml ]]; then
+    mkdir -p "${backup_dir}/opt/harmony-smp/webapps/ROOT/WEB-INF/classes"
+    cp -p /opt/harmony-smp/webapps/ROOT/WEB-INF/classes/logback.xml \
+      "${backup_dir}/opt/harmony-smp/webapps/ROOT/WEB-INF/classes/"
+  fi
+
+  log "Backup created at ${backup_dir}"
+
+  rm -f /opt/harmony-smp/conf
+
+  install -d -m 0700 /var/lib/harmony-smp
+  echo "${backup_dir}" > /var/lib/harmony-smp/.migration-3.0.0-backup-path
+}
+
+case "${1:-}" in
+  install)
+    ;;
+
+  upgrade)
+    validate_upgrade_version "$2"
+
+    if dpkg --compare-versions "$2" lt "3.0.0"; then
+      prepare_migration_to_300
+    fi
+    ;;
+
+  abort-upgrade)
+    ;;
+
+  *)
+    die "preinst called with unknown argument '${1:-}'"
+    ;;
+esac
+
+# The generated conffile removals rename the 2.x conffiles on an upgrade,
+# so they come after the backup above.
+#DEBHELPER#

@@ -16,16 +16,10 @@ abstract class BaseImageDigestsValueSource : ValueSource<Map<String, String?>, B
   interface Params : ValueSourceParameters {
     val dockerExecutable: Property<String>
     val dockerfile: RegularFileProperty
-    val enabled: Property<Boolean>
     val execTimeoutSeconds: Property<Long>
   }
 
   override fun obtain(): Map<String, String?> {
-    if (parameters.enabled.orNull == false) {
-      logger.info("Base image digest tracking is disabled")
-      return emptyMap()
-    }
-
     val dockerfile = parameters.dockerfile.asFile.orNull
     require(dockerfile != null && dockerfile.isFile) {
       "Dockerfile not found at: ${parameters.dockerfile.orNull}. " +

@@ -7,12 +7,14 @@ import org.gradle.api.provider.Provider
 import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.BuildConfig
 import org.niis.harmony.buildlogic.models.ComponentConfig
+import org.niis.harmony.buildlogic.providers.BaseImageDigestsValueSource
 import org.niis.harmony.buildlogic.wiring.workflows.registerCleanWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerCompileWorkflow
 import org.niis.harmony.buildlogic.wiring.workflows.registerDebWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerDockerWorkflowForTarget
 import org.niis.harmony.buildlogic.wiring.workflows.registerPrintDockerBaseDigestsTask
 import org.niis.harmony.buildlogic.wiring.workflows.registerStagingWorkflows
+import org.niis.harmony.buildlogic.wiring.workflows.registerVerificationWorkflows
 
 object PluginWiring {
 
@@ -27,6 +29,7 @@ object PluginWiring {
   data class ToolProviders(
     val docker: Provider<String>,
     val git: Provider<String>,
+    val bash: Provider<String>,
     val execTimeoutSeconds: Provider<Long>
   )
 
@@ -36,6 +39,7 @@ object PluginWiring {
     val context = createBuildContext(root)
 
     root.registerCleanWorkflows(context.components.values)
+    root.registerVerificationWorkflows(context.tools)
 
     context.components.values.forEach { componentConfig ->
       registerComponentWorkflows(componentConfig, context)
@@ -60,6 +64,7 @@ object PluginWiring {
   private fun createToolProviders(root: Project): ToolProviders = ToolProviders(
     docker = root.providers.gradleProperty("harmony.exec.docker").orElse("docker"),
     git = root.providers.gradleProperty("harmony.exec.git").orElse("git"),
+    bash = root.providers.gradleProperty("harmony.exec.bash").orElse("bash"),
     execTimeoutSeconds = root.providers.gradleProperty("harmony.exec.timeoutSec")
       .map { it.toLong() }
       .orElse(120L)
@@ -70,6 +75,14 @@ object PluginWiring {
     val stagingTasks = context.root.registerStagingWorkflows(component, context, dependsOn = compileTask)
 
     val dockerfileProvider = stagingTasks.docker.flatMap { it.stagingDir.file("Dockerfile") }
+
+    val sourceDockerfile = context.root.layout.projectDirectory
+      .file("components/${component.name}/packaging/docker/Dockerfile")
+    val baseImageDigestsProvider = context.root.providers.of(BaseImageDigestsValueSource::class.java) {
+      parameters.dockerExecutable.set(context.tools.docker)
+      parameters.dockerfile.set(sourceDockerfile)
+      parameters.execTimeoutSeconds.set(context.tools.execTimeoutSeconds)
+    }
 
     context.root.registerDockerWorkflowForTarget(
       nameForTask = component.name,
@@ -83,13 +96,13 @@ object PluginWiring {
       contextDirProvider = stagingTasks.docker.flatMap { it.stagingDir },
       dockerfileProvider = dockerfileProvider,
       stagingFingerprintProvider = stagingTasks.docker.flatMap { it.stagingFingerprint },
+      baseImageDigestsProvider = baseImageDigestsProvider,
       cacheRestoreOnly = context.build.cache.restoreOnly
     )
 
     context.root.registerPrintDockerBaseDigestsTask(
       nameForTask = component.name,
-      tools = context.tools,
-      dockerfileProvider = dockerfileProvider
+      baseImageDigestsProvider = baseImageDigestsProvider
     )
 
     val debTasksByDistro = context.root.registerDebWorkflows(component, context, stagingTasks.debByDistro)
@@ -137,13 +150,6 @@ object PluginWiring {
         patternLayout { artifact("v[revision]/liquibase-[revision].[ext]") }
         metadataSources { artifact() }
         content { includeModule("liquibase", "liquibase") }
-      }
-      ivy {
-        name = "ApacheTomcatArchives9"
-        url = root.uri("https://archive.apache.org/dist/tomcat/tomcat-9")
-        patternLayout { artifact("v[revision]/bin/apache-tomcat-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("apache", "tomcat") }
       }
       ivy {
         name = "ApacheTomcatArchives10"

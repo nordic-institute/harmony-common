@@ -14,19 +14,6 @@ import kotlin.test.assertTrue
 class BaseImageDigestsValueSourceTest {
 
   @Test
-  fun `returns empty map when tracking is disabled`() {
-    val project = newProject()
-    val dockerfilePath = File(project.projectDir, "Dockerfile").apply { writeText("FROM scratch") }
-
-    val result = obtain(project) {
-      enabled.set(false)
-      dockerfile.set(project.layout.file(project.provider { dockerfilePath }))
-    }
-
-    assertEquals(emptyMap(), result)
-  }
-
-  @Test
   fun `fails when dockerfile is missing`() {
     val project = newProject()
     val dockerfilePath = File(project.projectDir, "Dockerfile")
@@ -127,6 +114,41 @@ class BaseImageDigestsValueSourceTest {
     assertEquals(digest, result["ubuntu:24.04"])
     assertTrue(result.containsKey("scratch"))
     assertNull(result["scratch"], "scratch should have null digest")
+  }
+
+  @Test
+  fun `keys the map by the tag when the shipped Dockerfile shape declares its base as an argument`() {
+    val project = newProject()
+    val dockerfilePath = File(project.projectDir, "Dockerfile").apply {
+      writeText(
+        """
+        ARG BASE_IMAGE=ubuntu:24.04
+        FROM ${'$'}{BASE_IMAGE}
+        """.trimIndent()
+      )
+    }
+
+    val digest = "sha256:" + "f".repeat(64)
+    val script = File(project.projectDir, "fake-docker.sh").apply {
+      writeText(
+        """
+        #!/bin/sh
+        if [ "${'$'}4" = "ubuntu:24.04" ]; then
+          printf 'Digest: %s\n' "$digest"
+          exit 0
+        fi
+        exit 1
+        """.trimIndent()
+      )
+      setExecutable(true)
+    }
+
+    val result = obtain(project) {
+      dockerfile.set(project.layout.file(project.provider { dockerfilePath }))
+      dockerExecutable.set(script.absolutePath)
+    }
+
+    assertEquals(mapOf("ubuntu:24.04" to digest), result)
   }
 
   @Test
@@ -305,7 +327,6 @@ class BaseImageDigestsValueSourceTest {
   ): Map<String, String?> {
     return project.providers.of(BaseImageDigestsValueSource::class.java) {
       parameters.execTimeoutSeconds.set(5)
-      parameters.enabled.convention(true)
       configure(parameters)
     }.get()
   }

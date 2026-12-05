@@ -10,8 +10,16 @@ object BuildOutputPaths {
   fun compileMarker(project: Project, component: String, version: Provider<String>): Provider<RegularFile> =
     version.flatMap { project.layout.buildDirectory.file("metadata/compile/$component/$it.json") }
 
-  fun compileMarkerDir(project: Project, component: String): Provider<Directory> =
-    project.layout.buildDirectory.dir("metadata/compile/$component")
+  fun componentOutputRoots(project: Project, component: String): List<Provider<Directory>> =
+    listOf(
+      "staging/$component",
+      "metadata/compile/$component",
+      "metadata/staging/$component",
+      "metadata/docker/$component",
+      "metadata/deb/$component",
+      "docker/$component",
+      "deb/$component"
+    ).map { project.layout.buildDirectory.dir(it) }
 
   fun stagingFingerprint(project: Project, component: String, scope: Scope, distro: String? = null): Provider<RegularFile> {
     val scopeSegment = scope.name.lowercase()
@@ -32,12 +40,6 @@ object BuildOutputPaths {
   fun debMarker(project: Project, component: String, version: Provider<String>, distro: String): Provider<RegularFile> =
     version.flatMap { project.layout.buildDirectory.file("metadata/deb/$component/$distro/$it.json") }
 
-  fun debMarkerDir(project: Project, component: String): Provider<Directory> =
-    project.layout.buildDirectory.dir("metadata/deb/$component")
-
-  fun debArtifactsRoot(project: Project, component: String, version: Provider<String>): Provider<Directory> =
-    version.flatMap { project.layout.buildDirectory.dir("deb/$component/$it") }
-
   fun debOutputDir(project: Project, component: String, version: Provider<String>, distro: String): Provider<Directory> =
     version.flatMap { project.layout.buildDirectory.dir("deb/$component/$it/$distro") }
 
@@ -47,9 +49,6 @@ object BuildOutputPaths {
   fun dockerMarker(project: Project, component: String, version: Provider<String>): Provider<RegularFile> =
     version.flatMap { project.layout.buildDirectory.file("metadata/docker/$component/$it.json") }
 
-  fun dockerMarkerDir(project: Project, component: String): Provider<Directory> =
-    project.layout.buildDirectory.dir("metadata/docker/$component")
-
   fun dockerOutputTar(project: Project, component: String, version: Provider<String>): Provider<RegularFile> =
     version.flatMap { project.layout.buildDirectory.file("docker/$component/$it/image.tar") }
 
@@ -58,4 +57,10 @@ object BuildOutputPaths {
 
   fun dockerOutputOciTar(project: Project, component: String, version: Provider<String>): Provider<RegularFile> =
     version.flatMap { project.layout.buildDirectory.file("docker/$component/$it/image-oci.tar") }
+
+  fun batsToolsDir(project: Project): Provider<Directory> =
+    project.layout.buildDirectory.dir("tools/bats")
+
+  fun batsReportsDir(project: Project): Provider<Directory> =
+    project.layout.buildDirectory.dir("reports/bats")
 }

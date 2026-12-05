@@ -1,113 +1,409 @@
 #!/bin/bash
-if [[ "$1" = "configure" && -n "$2" ]]; then
-  MIN_VERSION="1.4.0"
-  if dpkg --compare-versions "$MIN_VERSION" gt "$2"; then
-    echo "harmony-ap: ERROR: Upgrade from version $2 not supported." >&2
-    exit 1
-  fi
-fi
 
-get_prop() {
-  local prop="$1";
-  grep -m1 -Po "^${prop}\s*=\s*\K.*$" /etc/harmony-ap/domibus.properties 2>/dev/null || echo ""
-}
+set -eo pipefail
 
+# Source confmodule before `set -u`. debconf in Jammy is not nounset-safe
+# https://salsa.debian.org/pkg-debconf/debconf/-/merge_requests/12
+# shellcheck disable=SC1091 # dpkg's debconf confmodule exists only on the target host, no repo copy to follow
 . /usr/share/debconf/confmodule
 
-if [ "$1" = "configure" ] || [ "$1" = "reconfigure" ]; then
+set -u
+trap 'db_stop 2>/dev/null || true' EXIT
 
-  db_beginblock
-  db_input high harmony-ap/adminuser || true
-  db_input high harmony-ap/adminpassword || true
-  db_endblock
-  db_go
+readonly PACKAGE="harmony-ap"
+readonly SECURITY_DIR="/var/lib/${PACKAGE}/security"
+readonly CREDENTIALS_DIR="${SECURITY_DIR}/credentials"
 
-  USEDYNAMIC="$(get_prop domibus.dynamicdiscovery.useDynamicDiscovery)"
-  if [[ -n "$USEDYNAMIC" ]]; then
-    db_set harmony-ap/usedynamicdiscovery "$USEDYNAMIC"
+die() {
+  echo "${PACKAGE}: ERROR: $1" >&2
+  exit 1
+}
+
+check_state_file() {
+  [[ -f "${SECURITY_DIR}/$1" ]]
+}
+
+# =============================================================================
+# Drop-in and secrets readers (duplicated from harmony-deb)
+#
+# The config script runs before package files are unpacked on fresh install,
+# so it cannot source harmony-deb. Keep these functions in sync.
+# =============================================================================
+
+readonly DROPIN_CONFIGS_DIR="/etc/systemd/system/${PACKAGE}.service.d"
+
+# Keep in sync with harmony-common:common::log, the shape the readers below
+# report in.
+log() {
+  echo "${PACKAGE}: $1: $2" >&2
+}
+
+# Keep in sync with harmony-deb:deb::parse_dropin_value
+parse_dropin_value() {
+  local quoted="$1" rest="$2" out="" c i closed=0
+  local n="${#rest}"
+  case "${quoted}" in
+    "")
+      [[ "${rest}" != *[[:space:]\"\'\\]* ]] || return 1
+      out="${rest}"
+      ;;
+    "'")
+      [[ "${rest}" == *"'" ]] || return 1
+      out="${rest%\'}"
+      [[ "${out}" != *[\\\']* ]] || return 1
+      ;;
+    '"')
+      i=0
+      while (( i < n )); do
+        c="${rest:i:1}"
+        case "${c}" in
+          "\\")
+            c="${rest:i+1:1}"
+            [[ "${c}" == '"' || "${c}" == "\\" ]] || return 1
+            out+="${c}"
+            (( i += 2 ))
+            ;;
+          '"')
+            (( i + 1 == n )) || return 1
+            closed=1
+            (( i += 1 ))
+            ;;
+          *)
+            out+="${c}"
+            (( i += 1 ))
+            ;;
+        esac
+      done
+      (( closed )) || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  local literal=""
+  i=0
+  n="${#out}"
+  while (( i < n )); do
+    c="${out:i:1}"
+    if [[ "${c}" == "%" ]]; then
+      [[ "${out:i+1:1}" == "%" ]] || return 1
+      (( i += 1 ))
+    fi
+    literal+="${c}"
+    (( i += 1 ))
+  done
+  printf '%s' "${literal}"
+}
+
+# Keep in sync with harmony-deb:deb::read_dropin_value
+read_dropin_value() {
+  local file="$1" key="$2"
+  [[ -f "${file}" ]] || return 1
+  local line rest quoted value="" found=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" != Environment=* ]]; then
+      # systemd strips the whitespace around a line and around its =, so
+      # an indented or spaced Environment line assigns too.
+      if [[ "${line}" =~ ^[[:space:]]*Environment[[:space:]]*= && "${line}" == *"${key}="* ]]; then
+        log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+        return 2
+      fi
+      continue
+    fi
+    rest="${line#Environment=}"
+    case "${rest}" in
+      "${key}="*)   quoted=""  ;;
+      "\"${key}="*) quoted='"' ;;
+      "'${key}="*)  quoted="'" ;;
+      *)
+        if [[ "${rest}" == *"${key}="* ]]; then
+          log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+          return 2
+        fi
+        continue
+        ;;
+    esac
+    rest="${rest#*=}"
+    if ! value="$(parse_dropin_value "${quoted}" "${rest}")"; then
+      log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+      return 2
+    fi
+    found=1
+  done < "${file}"
+  (( found )) || return 1
+  printf '%s' "${value}"
+}
+
+# Keep in sync with harmony-deb:deb::get_dropin
+get_dropin() {
+  local key="$1"
+
+  local file file_value value="" found=1
+  for file in "${DROPIN_CONFIGS_DIR}"/*.conf; do
+    [[ -e "${file}" ]] || continue
+    if file_value="$(read_dropin_value "${file}" "${key}")"; then
+      value="${file_value}"
+      found=0
+    else
+      (( $? == 1 )) || return 2
+    fi
+  done
+
+  printf '%s' "${value}"
+  return "${found}"
+}
+
+# Keep in sync with harmony-deb:deb::die_on_unreadable_dropin
+die_on_unreadable_dropin() {
+  die "Refusing to continue: an Environment= line of the drop-ins could not be read (see above)."
+}
+
+# Keep in sync with harmony-deb:deb::credential_file and the strip loop with
+# harmony-common:common::password_file_content.
+credential_file() {
+  local name="${1#HARMONY_}"
+  name="${name%_PASSWORD}"
+  name="${name//_/-}"
+  printf '%s/%s.password' "${CREDENTIALS_DIR}" "${name,,}"
+}
+
+# Keep in sync with harmony-deb:deb::get_secret
+get_secret() {
+  local -n ref_config_get_secret_out="$2"
+  ref_config_get_secret_out=''
+
+  local ref_config_get_secret_file ref_config_get_secret_raw=''
+  ref_config_get_secret_file="$(credential_file "$1")"
+  [[ -r "${ref_config_get_secret_file}" ]] || return 0
+  {
+    IFS= read -r -d '' ref_config_get_secret_raw || true
+  } < "${ref_config_get_secret_file}" \
+    || die "Failed to read the credential file ${ref_config_get_secret_file}."
+  while [[ "${ref_config_get_secret_raw}" == *[$'\r\n'] ]]; do
+    ref_config_get_secret_raw="${ref_config_get_secret_raw%[$'\r\n']}"
+  done
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  ref_config_get_secret_out="${ref_config_get_secret_raw}"
+}
+
+# Keep in sync with harmony-deb:deb::get_config
+get_config() {
+  get_dropin "$1"
+}
+
+# Keep in sync with harmony-deb:deb::config_or_empty
+config_or_empty() {
+  local value
+  if value="$(get_config "$1")"; then
+    printf '%s' "${value}"
+  else
+    (( $? == 1 )) || die_on_unreadable_dropin
   fi
-  db_input high harmony-ap/usedynamicdiscovery
-  db_go
+}
 
-  db_get harmony-ap/usedynamicdiscovery
-  USEDYNAMIC="${RET}"
+prompt_debconf_value() {
+  local template="$1" dropin_var="$2" initial="${3:-}" priority="${4:-high}"
 
-  SML_ZONE="$(get_prop domibus.smlzone)"
-  if [[ -n "$SML_ZONE" ]]; then
-    db_set harmony-ap/smlzone "$SML_ZONE"
+  local existing
+  existing="$(config_or_empty "${dropin_var}")" || exit 1
+
+  db_get "${template}"
+  if [[ -z "${RET:-}" ]]; then
+    if [[ -n "${existing}" ]]; then
+      db_set "${template}" "${existing}"
+    elif [[ -n "${initial}" ]]; then
+      db_set "${template}" "${initial}"
+    fi
   fi
-  if [ "$USEDYNAMIC" = true ]; then
-    db_input high harmony-ap/smlzone
+
+  [[ "${IS_UPGRADE}" == true && -n "${existing}" ]] && return 0
+
+  db_input "${priority}" "${template}" || true
+}
+
+require_debconf_value() {
+  local template="$1" label="$2"
+
+  db_get "${template}"
+  [[ -n "${RET}" ]] || die "${label} is required. Run 'dpkg-reconfigure harmony-ap' to retry."
+}
+
+require_debconf_number() {
+  local template="$1" label="$2"
+
+  require_debconf_value "${template}" "${label}"
+  [[ "${RET}" =~ ^[0-9]+$ ]] || die "${label} must be a number, got: '${RET}'. Run 'dpkg-reconfigure harmony-ap' to retry."
+}
+
+keystore_absent() {
+  local file_prefix="$1"
+
+  ! check_state_file "${file_prefix}.p12" && ! check_state_file "${file_prefix}.jks"
+}
+
+configure_debconf() {
+  local action="$1" old_version="${2:-}"
+
+  local is_fresh=false
+  IS_UPGRADE=false
+  local is_reconf=false
+
+  if [[ "${action}" == "reconfigure" ]]; then
+    is_reconf=true
+  elif [[ -z "${old_version}" ]]; then
+    is_fresh=true
+  else
+    IS_UPGRADE=true
+  fi
+  readonly IS_UPGRADE
+
+  if [[ "${IS_UPGRADE}" == true ]] && dpkg --compare-versions "${old_version}" lt "3.0.0"; then
+    return 0
+  fi
+
+  if [[ "${is_reconf}" == true ]]; then
+    db_title "Harmony AP - Reconfiguration"
+    db_input high harmony-ap/reconfigure-notice || true
     db_go
   fi
 
-  db_input high harmony-ap/partyname || true
+  if [[ "${is_fresh}" == true ]]; then
+    db_title "Harmony AP - Administrator"
+    db_beginblock
+    db_input high harmony-ap/adminuser || true
+    db_input high harmony-ap/adminpassword || true
+    db_endblock
+    db_go
+
+    require_debconf_value harmony-ap/adminuser "Administrator username"
+  fi
+
+  db_title "Harmony AP - AS4 Identity"
+  prompt_debconf_value harmony-ap/partyname HARMONY_IDENTITY_KEY_ALIAS
   db_go
+
+  require_debconf_value harmony-ap/partyname "Party name"
   db_get harmony-ap/partyname
-  PARTY_NAME=$RET
+  local party_name="${RET}"
 
-  if [[ ! -f /etc/harmony-ap/ap-keystore.jks && ! -f /etc/harmony-ap/ap-keystore.p12 ]]; then
-    db_get harmony-ap/securitydn
-    if [[ -z $RET ]]; then
-      db_set harmony-ap/securitydn "CN=$PARTY_NAME"
-    fi
-    db_input high harmony-ap/securitydn || true
+  if keystore_absent ap-keystore; then
+    db_subst harmony-ap/securitydn default "CN=${party_name}"
+    prompt_debconf_value harmony-ap/securitydn HARMONY_IDENTITY_CERT_DN
     db_go
   fi
 
-  if [[ ! -f /etc/harmony-ap/tls-keystore.jks && ! -f /etc/harmony-ap/tls-keystore.p12 ]]; then
-    db_get harmony-ap/serverdn
-    if [[ -z $RET ]]; then
-      db_set harmony-ap/serverdn "CN=$(hostname -f)"
+  db_title "Harmony AP - TLS"
+  if keystore_absent tls-keystore; then
+    local fqdn san_default
+    fqdn="$(hostname -f 2>/dev/null || hostname)"
+    if [[ "${fqdn}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${fqdn}" == *:* ]]; then
+      san_default="IP:${fqdn}"
+    else
+      san_default="DNS:${fqdn}"
     fi
-    db_input high harmony-ap/serverdn || true
-    db_go
-
-    db_get harmony-ap/serversan
-    if [[ -z $RET ]]; then
-      db_set harmony-ap/serversan "DNS:$(hostname -f)"
-    fi
-    db_input high harmony-ap/serversan || true
+    db_subst harmony-ap/serverdn default "CN=${fqdn}"
+    db_subst harmony-ap/serversan default "${san_default}"
+    prompt_debconf_value harmony-ap/serverdn HARMONY_TLS_CERT_DN
+    prompt_debconf_value harmony-ap/serversan HARMONY_TLS_CERT_SAN
     db_go
   fi
 
-  db_input high harmony-ap/tomcatport || true
+  prompt_debconf_value harmony-ap/tomcatport HARMONY_SERVER_PORT
   db_go
 
+  require_debconf_number harmony-ap/tomcatport "Tomcat port"
+
+  db_title "Harmony AP - Database"
+  prompt_debconf_value harmony-ap/database-host HARMONY_DB_HOST
+  db_go
+
+  require_debconf_value harmony-ap/database-host "Database host"
+  db_get harmony-ap/database-host
+  local db_host="${RET}"
+  local db_priority=high
+  if [[ "${db_host}" == "localhost" ]]; then
+    db_priority=medium
+    db_title "Harmony AP - Database (advanced)"
+    if [[ "${is_reconf}" == true ]]; then
+      prompt_debconf_value harmony-ap/database-type HARMONY_DB_TYPE "" medium
+    fi
+  else
+    prompt_debconf_value harmony-ap/database-type HARMONY_DB_TYPE
+  fi
+
   db_beginblock
-  DB_HOST="$(get_prop domibus.database.serverName)"
-  if [[ -n "$DB_HOST" ]]; then
-    db_set harmony-ap/database-host "$DB_HOST"
-  fi
-  db_input high harmony-ap/database-host
-  DB_PORT="$(get_prop domibus.database.port)"
-  if [[ -n "$DB_PORT" ]]; then
-    db_set harmony-ap/database-port "$DB_PORT"
-  fi
-  db_input high harmony-ap/database-port
-  DB_SCHEMA="$(get_prop domibus.database.schema)"
-  if [[ -n "$DB_SCHEMA" ]]; then
-    db_set harmony-ap/database-schema "$DB_SCHEMA"
-  fi
-  db_input high harmony-ap/database-schema
+  prompt_debconf_value harmony-ap/database-port HARMONY_DB_PORT "" "${db_priority}"
+  prompt_debconf_value harmony-ap/database-schema HARMONY_DB_SCHEMA "" "${db_priority}"
   db_endblock
   db_go
 
+  require_debconf_number harmony-ap/database-port "Database port"
+  require_debconf_value harmony-ap/database-schema "Database schema"
   db_get harmony-ap/database-schema
-  DB_SCHEMA="$RET"
+  local db_schema="${RET}"
 
+  db_subst harmony-ap/database-user db_schema "${db_schema}"
   db_beginblock
-  DB_USER="$(get_prop domibus.database.user)"
-  if [[ -n "$DB_USER" ]]; then
-    db_set harmony-ap/database-user "$DB_USER"
+  prompt_debconf_value harmony-ap/database-user HARMONY_DB_USER "" "${db_priority}"
+
+  local db_password_secret
+  get_secret HARMONY_DB_PASSWORD db_password_secret
+  if [[ "${IS_UPGRADE}" != true ]] || [[ -z "${db_password_secret}" ]]; then
+    db_input "${db_priority}" harmony-ap/database-password || true
   fi
-  db_subst harmony-ap/database-user db_schema "$DB_SCHEMA"
-  db_input high harmony-ap/database-user
-  db_input high harmony-ap/database-password
   db_endblock
   db_go
 
-fi
+  require_debconf_value harmony-ap/database-user "Database user"
 
-# TODO add some checking of values?
-db_stop
+  db_title "Harmony AP - Scheduler Database (advanced)"
+  db_input medium harmony-ap/scheduler-separate-db || true
+  db_go
+
+  db_get harmony-ap/scheduler-separate-db
+  if [[ "${RET:-false}" == true ]]; then
+    prompt_debconf_value harmony-ap/scheduler-database-host HARMONY_SCHEDULER_DB_HOST "" medium
+    db_go
+
+    require_debconf_value harmony-ap/scheduler-database-host "Scheduler database host"
+    db_get harmony-ap/scheduler-database-host
+    local scheduler_db_host="${RET}"
+
+    if [[ "${scheduler_db_host}" != "localhost" ]]; then
+      prompt_debconf_value harmony-ap/scheduler-database-type HARMONY_SCHEDULER_DB_TYPE "" medium
+
+      db_beginblock
+      prompt_debconf_value harmony-ap/scheduler-database-port HARMONY_SCHEDULER_DB_PORT "" medium
+      prompt_debconf_value harmony-ap/scheduler-database-schema HARMONY_SCHEDULER_DB_SCHEMA "" medium
+      db_endblock
+      db_go
+
+      require_debconf_number harmony-ap/scheduler-database-port "Scheduler database port"
+      require_debconf_value harmony-ap/scheduler-database-schema "Scheduler database schema"
+    elif [[ "${is_reconf}" == true ]]; then
+      prompt_debconf_value harmony-ap/scheduler-database-type HARMONY_SCHEDULER_DB_TYPE "" medium
+      db_go
+    fi
+
+    db_beginblock
+    prompt_debconf_value harmony-ap/scheduler-database-user HARMONY_SCHEDULER_DB_USER "" medium
+
+    local scheduler_db_password_secret
+    get_secret HARMONY_SCHEDULER_DB_PASSWORD scheduler_db_password_secret
+    if [[ "${IS_UPGRADE}" != true ]] || [[ -z "${scheduler_db_password_secret}" ]]; then
+      db_input medium harmony-ap/scheduler-database-password || true
+    fi
+    db_endblock
+    db_go
+
+    require_debconf_value harmony-ap/scheduler-database-user "Scheduler database user"
+  fi
+}
+
+case "${1:-}" in
+  configure|reconfigure)
+    configure_debconf "$1" "${2:-}"
+    ;;
+
+  *)
+    die "config called with unknown argument '${1:-}'"
+    ;;
+esac

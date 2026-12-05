@@ -1,41 +1,39 @@
 #!/command/with-contenv bash
-set -euo pipefail
+# shellcheck shell=bash
+set -Eeuo pipefail
 
-: "${JAVA_OPTS:=-Xms256m -Xmx512m -XX:+UseParallelGC -XX:+ExitOnOutOfMemoryError -XX:MaxMetaspaceSize=256m}"
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-jvm
+source /usr/lib/harmony-ap/lib/harmony-jvm || exit 1
 
-if [ "${HARMONY_MODE:-}" = init ]; then
-  harmony-log INFO "$NODE_ID" "svc-harmonyap" "Harmony Access Point is in init mode; startup skipped."
-    s6-svc -d /run/service/svc-harmonyap
-    exit 0
+trap common::report_errexit ERR
+
+# The RMI hostname pin below makes every exported JMX stub advertise the
+# loopback address, so a peer container's lookup gets a stub it cannot use,
+# while the registry and the server socket answer on the container's
+# interface. External access is an SSH port forward.
+#
+# The global -Djavax.net.ssl.trustStore* is NOT set: a JVM-default truststore
+# would shadow the system CAs for public outbound TLS
+
+# Tomcat refuses to bind the readiness socket when its path already exists
+if [[ -S "${HARMONY_SERVER_LOCAL_SOCKET_PATH}" ]]; then
+  rm -f "${HARMONY_SERVER_LOCAL_SOCKET_PATH}"
+elif [[ -e "${HARMONY_SERVER_LOCAL_SOCKET_PATH}" ]]; then
+  common::die "HARMONY_SERVER_LOCAL_SOCKET_PATH='${HARMONY_SERVER_LOCAL_SOCKET_PATH}' exists and is not a socket, so the readiness channel cannot bind there. Point the row at a free path or remove what occupies it."
 fi
 
-exec java \
-  $JAVA_OPTS \
-  --add-opens=java.base/java.lang=ALL-UNNAMED \
-  --add-opens=java.base/java.io=ALL-UNNAMED \
-  --add-opens=java.base/java.util=ALL-UNNAMED \
-  --add-opens=java.base/java.util.concurrent=ALL-UNNAMED \
-  --add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED \
-  --add-opens=java.base/java.nio=ALL-UNNAMED \
-  --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
-  --add-opens=java.management/sun.management=ALL-UNNAMED \
-  --add-opens=jdk.management/com.sun.management.internal=ALL-UNNAMED \
-  --add-exports=java.base/jdk.internal.ref=ALL-UNNAMED \
-  -Djava.awt.headless=true \
-  -Djava.io.tmpdir="${CATALINA_TEMP_DIR}" \
-  -Djava.rmi.server.hostname=127.0.0.1 \
-  -Djava.security.egd=file:/dev/urandom \
-  -Djava.util.logging.config.file="${HARMONY_BASE}/conf/logging.properties" \
-  -Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager \
-  -Djavax.net.ssl.trustStore="${TLS_TRUSTSTORE_PATH}" \
-  -Djavax.net.ssl.trustStorePassword="${TLS_TRUSTSTORE_PASSWORD}" \
-  -Dlogback.configurationFile="${LOGBACK_CONFIG_FILE}" \
-  -Dcatalina.base="${HARMONY_BASE}" \
-  -Dcatalina.home="${HARMONY_HOME}" \
-  -Ddomibus.config.location="${HARMONY_BASE}/etc" \
-  -Ddomibus.work.location="${ACTIVEMQ_WORK_LOCATION}" \
-  -Ddomibus.extensions.location="${HARMONY_HOME}" \
-  -Ddomibus.node.id="${NODE_ID}" \
-  -Ddomibus.backup.preserveFileDate="${PRESERVE_BACKUP_FILE_DATE}" \
-  -classpath "${HARMONY_HOME}/bin/bootstrap.jar:${HARMONY_HOME}/bin/tomcat-juli.jar" \
-  org.apache.catalina.startup.Bootstrap
+umask 0027
+
+# shellcheck disable=SC2034 # the launch reads it through the name it is given
+platform_args=(
+  "-Djava.io.tmpdir=${HARMONY_SERVER_TEMP_DIR}"
+  "-Djava.rmi.server.hostname=127.0.0.1"
+  "-Djava.util.logging.config.file=${HARMONY_CONFIG_DIR}/tomcat/logging.properties"
+  "-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager"
+  "-Dcatalina.base=${HARMONY_DATA_DIR}/tomcat"
+  "-Dcatalina.home=${HARMONY_HOME_DIR}/tomcat"
+  "-Ddomibus.work.location=${HARMONY_BROKER_WORK_DIR}"
+  -classpath
+  "${HARMONY_HOME_DIR}/tomcat/bin/bootstrap.jar:${HARMONY_HOME_DIR}/tomcat/bin/tomcat-juli.jar"
+)
+jvm::launch ap java platform_args

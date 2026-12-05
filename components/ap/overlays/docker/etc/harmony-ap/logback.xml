@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<configuration>
+    <!-- pattern definition -->
+    <conversionRule conversionWord="domibusLine" class="eu.domibus.logging.DomibusLineOfCallerConverter"/>
+    <conversionRule conversionWord="classNameConverter" class="eu.domibus.logging.DomibusClassNameOfCallerConverter"/>
+    <property name="encoderPattern"
+      value="%d{ISO8601} [%X{d_user}] [%X{d_domain}] [%X{d_messageId}] [%X{d_messageEntityId}] [%thread] %5p %classNameConverter{1}:%domibusLine - %m%n"
+      scope="global"/>
+    <property name="statisticsPattern" value="%d{ISO8601} %5p %classNameConverter{1}:%domibusLine - %m%n" scope="global"/>
+
+    <appender name="stdout" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${encoderPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <appender name="statistic" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${statisticsPattern}</pattern>
+        </encoder>
+    </appender>
+
+    <logger name="eu.domibus" level="${HARMONY_LOG_LEVEL:-INFO}" />
+
+    <logger name="eu.domibus.statistic" level="INFO" additivity="false">
+        <appender-ref ref="statistic"/>
+    </logger>
+
+    <!--  In order to enable logging of request/responses please change the loglevel to INFO -->
+    <logger name="org.apache.cxf" level="WARN">
+        <appender-ref ref="stdout"/>
+    </logger>
+
+    <root level="WARN">
+        <appender-ref ref="stdout"/>
+    </root>
+
+</configuration>

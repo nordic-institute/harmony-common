@@ -1,71 +1,77 @@
 #!/command/with-contenv bash
-set -euo pipefail
+# shellcheck shell=bash
+set -Eeuo pipefail
 
-# shellcheck disable=SC2034 # Used in sourced scripts
-readonly STAGE="config-structure"
+readonly COMMON_STAGE="config-structure"
 
-source /usr/lib/harmony-common
+# shellcheck source=components/shared/overlays/docker/usr/lib/component/lib/harmony-docker-directories
+source /usr/lib/harmony-ap/lib/harmony-docker-directories || exit 1
+
+trap common::report_errexit ERR
 
 verify_permissions() {
-  local HAS_PERMISSION_ISSUE=0
+  local has_permission_issue=0
 
-  [[ -r "$HARMONY_HOME" ]] || {
-    log WARN "HARMONY_HOME='$HARMONY_HOME' is not readable"
-    HAS_PERMISSION_ISSUE=1
+  [[ -r "${HARMONY_HOME_DIR}" ]] || {
+    common::log WARN "HARMONY_HOME_DIR='${HARMONY_HOME_DIR}' is not readable"
+    has_permission_issue=1
   }
 
-  [[ -w "$HARMONY_BASE" ]] || {
-    log WARN "HARMONY_BASE='$HARMONY_BASE' is not writable"
-    HAS_PERMISSION_ISSUE=1
+  [[ -w "${HARMONY_DATA_DIR}" ]] || {
+    common::log WARN "HARMONY_DATA_DIR='${HARMONY_DATA_DIR}' is not writable"
+    has_permission_issue=1
   }
 
-  if (( HAS_PERMISSION_ISSUE )); then
-    log WARN "Potential file permission issues detected. See documentation:"
-    log WARN "    https://github.com/nordic-institute/harmony-common/blob/main/doc/harmony-ap_docker_installation_guide.md#3211-distributed-file-systems#33-file-permissions-and-user-considerations"
+  if (( has_permission_issue )); then
+    common::log WARN "Potential file permission issues detected. See documentation:"
+    common::log WARN "  https://github.com/nordic-institute/harmony-common/blob/main/doc/harmony-ap_docker_installation_guide.md#33-file-permissions-and-user-considerations"
   fi
 }
 
-log INFO "Configuring access point"
-
 create_required_directories() {
-  local DIRECTORIES=(
-    "$HARMONY_BASE/etc"
-    "$HARMONY_BASE/etc/certs"
-    "$HARMONY_BASE/etc/plugins"
-    "$HARMONY_BASE/etc/plugins/config"
-    "$HARMONY_BASE/log"
-    "$HARMONY_BASE/work"
-    "$TEMP_DIR"
+  local directories=(
+    "${HARMONY_RUNTIME_DIR}"
+    "${HARMONY_DATA_DIR}/tomcat"
+    "${HARMONY_SECURITY_DIR}"
+    "${HARMONY_SECURITY_DIR}/certs"
+    "${HARMONY_SECURITY_DIR}/credentials"
+    "${HARMONY_CONFIG_DIR}/policies"
+    "${HARMONY_BROKER_WORK_DIR}"
+    "${HARMONY_SERVER_WORK_DIR}"
+    "${HARMONY_SERVER_TEMP_DIR}"
+    "${HARMONY_SERVER_ACCESS_LOG_DIR}"
+    "${HARMONY_CACHE_DIR}"
   )
 
-  for dir in "${DIRECTORIES[@]}"; do
-    mkdir -p "$dir"
-    chmod 0770 "$dir"
+  if [[ "${HARMONY_EARCHIVE_ENABLED}" == "true" ]]; then
+    directories+=("${HARMONY_EARCHIVE_STORAGE_DIR}")
+  fi
+
+  local dir
+  for dir in "${directories[@]}"; do
+    docker_directories::prepare_service_directory "${dir}"
   done
 }
 
-copy_configuration_file() {
-  cp --update=none "$HARMONY_HOME/setup/domibus.properties.template"  "$APPLICATION_CONFIG_PATH"
-  chmod 600 "$APPLICATION_CONFIG_PATH"
-}
+create_required_symlinks() {
+  local tomcat_conf_link="${HARMONY_DATA_DIR}/tomcat/conf"
 
-# Copy the configuration file to a temporary location before applying modifications.
-# This ensures that on network file systems (e.g., NFS), intermediate edits happen on a local copy
-# and the final file is moved atomically to its destination, preventing partial updates,
-# stale data, and file locking issues on distributed mounts.
-copy_temp_config() {
-  cp "$APPLICATION_CONFIG_PATH" "$APPLICATION_CONFIG_PATH_TEMP"
+  if [[ ! -e "${tomcat_conf_link}" ]]; then
+    ln -sfT "${HARMONY_CONFIG_DIR}/tomcat" "${tomcat_conf_link}"
+    common::log DEBUG "Created symlink: ${tomcat_conf_link} to ${HARMONY_CONFIG_DIR}/tomcat"
+  fi
+
+  common::link_directory_defaults "/usr/share/harmony-ap/policies" "${HARMONY_CONFIG_DIR}/policies" "default policy"
 }
 
 config_structure() {
-  log DEBUG "Started"
+  common::log DEBUG "Started"
 
   verify_permissions
   create_required_directories
-  copy_configuration_file
-  copy_temp_config
+  create_required_symlinks
 
-  log DEBUG "Done"
+  common::log DEBUG "Done"
 }
 
 config_structure

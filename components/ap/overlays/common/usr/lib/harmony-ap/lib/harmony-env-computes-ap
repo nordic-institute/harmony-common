@@ -1,0 +1,281 @@
+#!/bin/bash
+
+[[ -n "${LIB_COMPUTES_AP_INCLUDED:-}" ]] && return 0
+readonly LIB_COMPUTES_AP_INCLUDED=1
+
+computes_ap::broker_endpoint_list() {
+  local hosts="$1" prefix="$2" suffix="${3:-}"
+  local items item result=""
+
+  IFS=',' read -r -a items <<< "${hosts}"
+  for item in "${items[@]}"; do
+    item="${item//[[:space:]]/}"
+    [[ -n "${item}" ]] && result+="${prefix}${item}${suffix},"
+  done
+  printf '%s' "${result%,}"
+}
+
+computes_ap::compute_broker_url() {
+  local explicit_mode="${HARMONY_BROKER_TLS_MODE+set}" mode_default=verify-full
+  if [[ "${HARMONY_BROKER_URL:-}" == vm://* ]] || \
+     [[ -z "${HARMONY_BROKER_URL+set}" && "${HARMONY_BROKER_HOST}" == localhost ]]; then
+    mode_default=disabled
+  fi
+  common::emit_default_if_unset HARMONY_BROKER_TLS_MODE "${mode_default}"
+  local mode="${HARMONY_BROKER_TLS_MODE}"
+  [[ -z "${HARMONY_BROKER_URL+set}" ]] || return 0
+
+  if [[ "${HARMONY_BROKER_HOST}" == "localhost" ]]; then
+    [[ -z "${explicit_mode}" || "${mode}" == disabled ]] || common::die "HARMONY_BROKER_TLS_MODE='${mode}' has no subject with the embedded broker: HARMONY_BROKER_HOST is localhost. Set the mode to disabled, or point HARMONY_BROKER_HOST at an external broker."
+    env::emit HARMONY_BROKER_URL "vm://${HARMONY_BROKER_NAME}?create=false"
+  else
+    local endpoints prefix suffix options
+    case "${mode}" in
+      disabled) prefix="tcp://"; suffix=":${HARMONY_BROKER_PORT}"; options="randomize=false" ;;
+      verify-ca) prefix="ssl://"; suffix=":${HARMONY_BROKER_PORT}"; options="randomize=false&nested.verifyHostName=false" ;;
+      verify-full) prefix="ssl://"; suffix=":${HARMONY_BROKER_PORT}"; options="randomize=false&nested.verifyHostName=true" ;;
+      *) common::die "Unsupported message broker TLS mode: '${mode}'. Supported modes: disabled, verify-ca, verify-full." ;;
+    esac
+    endpoints="$(computes_ap::broker_endpoint_list "${HARMONY_BROKER_HOST}" "${prefix}" "${suffix}")"
+    env::emit HARMONY_BROKER_URL "failover:(${endpoints})?${options}"
+  fi
+}
+
+computes_ap::compute_broker_jmx_url() {
+  if [[ -n "${HARMONY_BROKER_JMX_URL+set}" ]]; then
+    [[ -n "${HARMONY_BROKER_JMX_TLS_MODE:-}" ]] \
+      || common::die "HARMONY_BROKER_JMX_URL is set: set HARMONY_BROKER_JMX_TLS_MODE explicitly (disabled, verify-full or mutual)."
+    return 0
+  fi
+
+  if [[ "${HARMONY_BROKER_HOST}" == "localhost" ]]; then
+    common::emit_default_if_unset HARMONY_BROKER_JMX_TLS_MODE disabled
+    local mode="${HARMONY_BROKER_JMX_TLS_MODE}"
+    [[ "${mode}" == disabled ]] || common::die "HARMONY_BROKER_JMX_TLS_MODE='${mode}' has no subject with the embedded broker: HARMONY_BROKER_HOST is localhost. Set the mode to disabled, or point HARMONY_BROKER_HOST at an external broker."
+  else
+    common::emit_default_if_unset HARMONY_BROKER_JMX_TLS_MODE verify-full
+  fi
+
+  local jmx_url
+  jmx_url="$(computes_ap::broker_endpoint_list "${HARMONY_BROKER_HOST}" "service:jmx:rmi:///jndi/rmi://" ":${HARMONY_BROKER_JMX_PORT}/jmxrmi")"
+  env::emit HARMONY_BROKER_JMX_URL "${jmx_url}"
+}
+
+computes_ap::compute_broker_embedded_config() {
+  common::refuse_path_beside_payload HARMONY_BROKER_CONFIG_PATH HARMONY_BROKER_CONFIG_B64
+  if [[ "${HARMONY_BROKER_HOST}" != localhost ]]; then
+    [[ "${HARMONY_BROKER_JMX_AUTH_ENABLED:-}" != true ]] \
+      || common::die "HARMONY_BROKER_JMX_AUTH_ENABLED=true has no subject with an external broker: the broker's own agent decides its authentication."
+    local declared
+    case "${env_class[HARMONY_BROKER_CONFIG_PATH]:-}" in
+      operator) declared=HARMONY_BROKER_CONFIG_PATH ;;
+      legacy)
+        # shellcheck disable=SC2154 # env::emit writes this resolver-owned provenance map
+        declared="${env_origin[HARMONY_BROKER_CONFIG_PATH]}"
+        ;;
+      *) return 0 ;;
+    esac
+    if [[ -n "${HARMONY_BROKER_CONFIG_PATH}" ]]; then
+      common::log WARN "${declared} is ignored: the message broker is external, so no embedded broker configuration is loaded."
+      env::emit_superseding HARMONY_BROKER_CONFIG_PATH ''
+    fi
+    return 0
+  fi
+
+  [[ -z "${HARMONY_BROKER_CONFIG_PATH+set}" || -n "${HARMONY_BROKER_CONFIG_PATH}" ]] \
+    || common::die "HARMONY_BROKER_CONFIG_PATH is set but empty. Unset it to use the default, or provide a value."
+  common::emit_if_unset HARMONY_BROKER_CONFIG_PATH "${HARMONY_CONFIG_DIR}/activemq.xml"
+  computes_shared::payload_path_follows HARMONY_BROKER_CONFIG_PATH HARMONY_BROKER_CONFIG_B64 activemq.xml
+  if [[ "${HARMONY_BROKER_JMX_ENABLED:-}" == true ]]; then
+    common::emit_default_if_unset HARMONY_BROKER_JMX_AUTH_ENABLED true
+  else
+    common::emit_default_if_unset HARMONY_BROKER_JMX_AUTH_ENABLED false
+  fi
+}
+
+computes_ap::compute_cluster_work_dirs() {
+  [[ "${HARMONY_CLUSTER_ENABLED}" == "true" ]] || return 0
+  [[ -n "${HARMONY_NODE_ID:-}" ]] \
+    || common::die "computes_ap::compute_cluster_work_dirs: HARMONY_NODE_ID required when HARMONY_CLUSTER_ENABLED=true"
+  if computes_shared::node_id_is_cluster_placeholder; then
+    common::die "HARMONY_NODE_ID='localhost' is the single-node placeholder and cannot be used in cluster mode: set a unique DNS label per node."
+  fi
+
+  env::emit HARMONY_SERVER_WORK_DIR "${HARMONY_SERVER_WORK_DIR}/${HARMONY_NODE_ID}"
+  env::emit HARMONY_BROKER_WORK_DIR "${HARMONY_BROKER_WORK_DIR}/${HARMONY_NODE_ID}"
+}
+
+computes_ap::emit_scheduler_if_diverges() {
+  local key="$1" ap_value="$2"
+  local sched_value="${!key:-}"
+  [[ "${sched_value}" == "${ap_value}" ]] && return 0
+  env::emit "${key}" "${sched_value}"
+}
+
+computes_ap::compute_pmode_payload_path() {
+  computes_shared::payload_path_follows HARMONY_PMODE_CONFIG_PATH HARMONY_PMODE_CONFIG_B64 pmode.xml
+}
+
+computes_ap::compute_broker_tls_payload_paths() {
+  computes_shared::payload_path_follows HARMONY_BROKER_TLS_CA_PATH HARMONY_BROKER_TLS_CA_B64 broker-ca.pem
+  computes_shared::payload_path_follows HARMONY_BROKER_JMX_TLS_CA_PATH HARMONY_BROKER_JMX_TLS_CA_B64 broker-jmx-ca.pem
+  computes_shared::payload_path_follows HARMONY_BROKER_TLS_KEYSTORE_PATH HARMONY_BROKER_TLS_KEYSTORE_B64 broker-keystore.p12
+}
+
+computes_ap::password_present() {
+  local companion="${1}_FILE"
+  [[ -n "${!1:-}" || -n "${!companion:-}" ]]
+}
+
+computes_ap::password_content() {
+  local ref_computes_ap_password_content_companion="${1}_FILE"
+  local -n ref_computes_ap_password_content_out="$2"
+
+  ref_computes_ap_password_content_out=''
+  if [[ -n "${!1:-}" ]]; then
+    # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+    ref_computes_ap_password_content_out="${!1}"
+  elif [[ -n "${!ref_computes_ap_password_content_companion:-}" ]]; then
+    [[ -r "${!ref_computes_ap_password_content_companion}" ]] \
+      || common::die "${ref_computes_ap_password_content_companion} target not readable: '${!ref_computes_ap_password_content_companion}'."
+    common::password_file_content "${!ref_computes_ap_password_content_companion}" "$2" || true
+  fi
+}
+
+computes_ap::emit_scheduler_password_if_diverges() {
+  local companion="HARMONY_SCHEDULER_DB_PASSWORD_FILE"
+  if [[ -n "${!companion:-}" ]]; then
+    [[ "${!companion}" == "${HARMONY_DB_PASSWORD_FILE:-}" ]] && return 0
+    env::emit "${companion}" "${!companion}"
+    return 0
+  fi
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_PASSWORD "${HARMONY_DB_PASSWORD:-}"
+}
+
+computes_ap::compute_db_dialect() {
+  [[ -n "${HARMONY_DB_DRIVER:-}" ]] || return 0
+  local db_dialect
+  db_dialect="$(database::dialect_from_driver "${HARMONY_DB_DRIVER}")"
+  common::emit_if_unset HARMONY_DB_DIALECT "${db_dialect}"
+}
+
+computes_ap::compute_scheduler_db() {
+  if [[ -z "${HARMONY_SCHEDULER_DB_URL:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_TYPE:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_DRIVER:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_HOST:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_PORT:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_SCHEMA:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_USER:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_TLS_CA_PATH:-}" \
+     && -z "${HARMONY_SCHEDULER_DB_TLS_CA_B64:-}" ]] \
+     && ! computes_ap::password_present HARMONY_SCHEDULER_DB_PASSWORD; then
+    return 0
+  fi
+
+  : "${HARMONY_SCHEDULER_DB_USER:=${HARMONY_DB_USER:-}}"
+
+  local main_effective_ca scheduler_ca
+  main_effective_ca="$(database::tls_effective_ca_path main "${HARMONY_DB_TLS_CA_PATH:-}" \
+    "${HARMONY_DB_TLS_CA_B64:-}" "${HARMONY_RUNTIME_DIR:-}")" || return 1
+  if [[ -z "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" ]]; then
+    HARMONY_SCHEDULER_DB_TLS_MODE="${HARMONY_DB_TLS_MODE:-}"
+  fi
+  if [[ -z "${HARMONY_SCHEDULER_DB_TLS_CA_B64:-}" && -z "${HARMONY_SCHEDULER_DB_TLS_CA_PATH:-}" ]]; then
+    HARMONY_SCHEDULER_DB_TLS_CA_PATH="${main_effective_ca}"
+  fi
+  computes_shared::db_tls_payload_path_follows scheduler HARMONY_SCHEDULER_DB_TLS_CA_PATH \
+    HARMONY_SCHEDULER_DB_TLS_CA_B64 || return 1
+
+  if [[ -n "${HARMONY_SCHEDULER_DB_URL:-}" ]]; then
+    database::url_refuse_tls_parameters HARMONY_SCHEDULER_DB_URL HARMONY_SCHEDULER_DB_TLS_MODE \
+      HARMONY_SCHEDULER_DB_TLS_CA_PATH "${HARMONY_SCHEDULER_DB_URL}"
+    local parsed_output parsed_host parsed_port parsed_schema parsed_type parsed_driver
+    parsed_output="$(database::parse_url "${HARMONY_SCHEDULER_DB_URL}")" || return 1
+    { read -r parsed_host; read -r parsed_port; read -r parsed_schema; } <<<"${parsed_output}"
+    [[ -n "${parsed_port}" ]] || parsed_port="${DATABASE_DEFAULT_PORT}"
+    parsed_type="$(database::type_from_url "${HARMONY_SCHEDULER_DB_URL}")" || return 1
+    parsed_driver="$(database::driver_from_url "${HARMONY_SCHEDULER_DB_URL}")" || return 1
+    computes_shared::settle_db_url_authority_value HARMONY_SCHEDULER_DB_TYPE   "${parsed_type}"   HARMONY_SCHEDULER_DB_URL false
+    computes_shared::settle_db_url_authority_value HARMONY_SCHEDULER_DB_HOST   "${parsed_host}"   HARMONY_SCHEDULER_DB_URL false
+    computes_shared::settle_db_url_authority_value HARMONY_SCHEDULER_DB_PORT   "${parsed_port}"   HARMONY_SCHEDULER_DB_URL false
+    computes_shared::settle_db_url_authority_value HARMONY_SCHEDULER_DB_SCHEMA "${parsed_schema}" HARMONY_SCHEDULER_DB_URL false
+    computes_shared::settle_db_url_authority_value HARMONY_SCHEDULER_DB_DRIVER "${parsed_driver}" HARMONY_SCHEDULER_DB_URL false
+    scheduler_ca="$(computes_shared::db_tls_embedded_ca_path scheduler "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" \
+      HARMONY_SCHEDULER_DB_TLS_CA_PATH HARMONY_SCHEDULER_DB_TLS_CA_B64)" || return 1
+    if database::tls_composes_provider "${parsed_type}" "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" "${scheduler_ca}"; then
+      database::url_refuse_provider_parameters HARMONY_SCHEDULER_DB_URL "${HARMONY_SCHEDULER_DB_URL}"
+    fi
+    HARMONY_SCHEDULER_DB_URL="$(database::url_with_tls_params "${HARMONY_SCHEDULER_DB_URL}" \
+      "${parsed_type}" "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" "${scheduler_ca}")" || return 1
+  else
+    : "${HARMONY_SCHEDULER_DB_TYPE:=${HARMONY_DB_TYPE:-}}"
+    : "${HARMONY_SCHEDULER_DB_HOST:=${HARMONY_DB_HOST:-}}"
+    : "${HARMONY_SCHEDULER_DB_PORT:=${HARMONY_DB_PORT:-}}"
+    : "${HARMONY_SCHEDULER_DB_SCHEMA:=${HARMONY_DB_SCHEMA:-}}"
+    if [[ "${HARMONY_SCHEDULER_DB_TYPE:-}" == "${HARMONY_DB_TYPE:-}" ]]; then
+      : "${HARMONY_SCHEDULER_DB_DRIVER:=${HARMONY_DB_DRIVER:-}}"
+    fi
+    if [[ -n "${HARMONY_SCHEDULER_DB_HOST:-}" ]]; then
+      local scheduler_driver
+      scheduler_ca="$(computes_shared::db_tls_embedded_ca_path scheduler "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" \
+        HARMONY_SCHEDULER_DB_TLS_CA_PATH HARMONY_SCHEDULER_DB_TLS_CA_B64)" || return 1
+      HARMONY_SCHEDULER_DB_URL="$(database::build_url \
+        "${HARMONY_SCHEDULER_DB_TYPE:-}" \
+        "${HARMONY_SCHEDULER_DB_HOST}" \
+        "${HARMONY_SCHEDULER_DB_PORT:-}" \
+        "${HARMONY_SCHEDULER_DB_SCHEMA:-}" \
+        "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" \
+        "${scheduler_ca}")" || return 1
+      scheduler_driver="$(database::driver_from_url "${HARMONY_SCHEDULER_DB_URL}")" || return 1
+      : "${HARMONY_SCHEDULER_DB_DRIVER:=${scheduler_driver}}"
+    fi
+  fi
+
+  if [[ -z "${HARMONY_SCHEDULER_DB_DIALECT:-}" ]]; then
+    local scheduler_db_dialect
+    scheduler_db_dialect="$(database::dialect_from_driver "${HARMONY_SCHEDULER_DB_DRIVER:-}")"
+    HARMONY_SCHEDULER_DB_DIALECT="${scheduler_db_dialect}"
+  fi
+
+  if ! computes_ap::password_present HARMONY_SCHEDULER_DB_PASSWORD; then
+    if [[ "${HARMONY_SCHEDULER_DB_USER:-}" == "${HARMONY_DB_USER:-}" \
+       && "${HARMONY_SCHEDULER_DB_HOST:-}" == "${HARMONY_DB_HOST:-}" ]]; then
+      # shellcheck disable=SC2034 # both forms are read back by name below
+      if [[ -n "${HARMONY_DB_PASSWORD_FILE:-}" && -z "${HARMONY_DB_PASSWORD:-}" ]]; then
+        HARMONY_SCHEDULER_DB_PASSWORD_FILE="${HARMONY_DB_PASSWORD_FILE}"
+      else
+        HARMONY_SCHEDULER_DB_PASSWORD="${HARMONY_DB_PASSWORD:-}"
+      fi
+    else
+      common::die "HARMONY_SCHEDULER_DB_PASSWORD is required: the scheduler runs against database identity '${HARMONY_SCHEDULER_DB_USER:-}'@'${HARMONY_SCHEDULER_DB_HOST:-}' which differs from the AP identity '${HARMONY_DB_USER:-}'@'${HARMONY_DB_HOST:-}'. Set HARMONY_SCHEDULER_DB_PASSWORD or HARMONY_SCHEDULER_DB_PASSWORD_FILE."
+    fi
+  fi
+
+  local scheduler_password_content ap_password_content
+  computes_ap::password_content HARMONY_SCHEDULER_DB_PASSWORD scheduler_password_content
+  computes_ap::password_content HARMONY_DB_PASSWORD ap_password_content
+  if [[ "${HARMONY_SCHEDULER_DB_USER:-}" == "${HARMONY_DB_USER:-}" \
+     && "${HARMONY_SCHEDULER_DB_HOST:-}" == "${HARMONY_DB_HOST:-}" \
+     && "${scheduler_password_content}" != "${ap_password_content}" ]]; then
+    common::die "The scheduler database password does not match the AP one. The scheduler shares the AP database identity '${HARMONY_SCHEDULER_DB_USER:-}'@'${HARMONY_SCHEDULER_DB_HOST:-}', and a single identity cannot hold two passwords. Either unset the scheduler password (HARMONY_SCHEDULER_DB_PASSWORD or its _FILE companion, Harmony will inherit the AP password) or use a distinct user or host for the scheduler."
+  fi
+
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_URL      "${HARMONY_DB_URL:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_TYPE     "${HARMONY_DB_TYPE:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_DRIVER   "${HARMONY_DB_DRIVER:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_DIALECT  "${HARMONY_DB_DIALECT:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_HOST     "${HARMONY_DB_HOST:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_PORT     "${HARMONY_DB_PORT:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_SCHEMA   "${HARMONY_DB_SCHEMA:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_USER     "${HARMONY_DB_USER:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_TLS_MODE "${HARMONY_DB_TLS_MODE:-}"
+  computes_ap::emit_scheduler_if_diverges HARMONY_SCHEDULER_DB_TLS_CA_PATH "${main_effective_ca}"
+  computes_ap::emit_scheduler_password_if_diverges
+
+  local row
+  for row in URL TYPE DRIVER DIALECT HOST PORT SCHEMA USER TLS_MODE TLS_CA_PATH PASSWORD PASSWORD_FILE; do
+    [[ -n "${env_class[HARMONY_SCHEDULER_DB_${row}]+set}" ]] || unset "HARMONY_SCHEDULER_DB_${row}"
+  done
+}

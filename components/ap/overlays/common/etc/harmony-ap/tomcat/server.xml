@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<Server port="-1" shutdown="SHUTDOWN">
+    <Listener className="org.apache.catalina.startup.VersionLoggerListener" logArgs="false"/>
+    <Listener className="org.apache.catalina.core.JreMemoryLeakPreventionListener"/>
+    <Listener className="org.apache.catalina.mbeans.GlobalResourcesLifecycleListener"/>
+    <Listener className="org.apache.catalina.core.ThreadLocalLeakPreventionListener"/>
+    <!-- Property substitution re-scans the substituted text and would expand a
+         ${...} sequence inside a password. -->
+    <Listener className="org.niis.harmony.tomcat.HarmonyTlsPasswordsListener"
+              keystorePasswordVariable="HARMONY_TLS_KEYSTORE_PASSWORD"
+              truststorePasswordVariable="HARMONY_TLS_TRUSTSTORE_PASSWORD"
+              keyPasswordVariable="HARMONY_TLS_KEY_PASSWORD"/>
+
+    <Service name="Catalina">
+
+        <Connector SSLEnabled="${HARMONY_SERVER_SSL_ENABLED}"
+                   protocol="org.apache.coyote.http11.Http11NioProtocol"
+                   port="${HARMONY_SERVER_PORT}"
+                   maxThreads="${HARMONY_SERVER_MAX_THREADS}"
+                   scheme="${HARMONY_SERVER_SCHEME}"
+                   secure="${HARMONY_SERVER_SECURE}"
+                   encodedSolidusHandling="reject">
+            <SSLHostConfig hostName="_default_"
+                           certificateVerification="${HARMONY_SERVER_TLS_CLIENT_AUTH}"
+                           truststoreFile="${HARMONY_TLS_TRUSTSTORE_PATH}"
+                           truststoreType="${HARMONY_TLS_TRUSTSTORE_TYPE}">
+                <Certificate certificateKeystoreFile="${HARMONY_TLS_KEYSTORE_PATH}"
+                             certificateKeystoreType="${HARMONY_TLS_KEYSTORE_TYPE}"
+                             certificateKeyAlias="${HARMONY_TLS_KEY_ALIAS}"/>
+            </SSLHostConfig>
+        </Connector>
+
+        <Connector protocol="org.apache.coyote.http11.Http11NioProtocol"
+                   unixDomainSocketPath="${HARMONY_SERVER_LOCAL_SOCKET_PATH}"
+                   unixDomainSocketPathPermissions="rw-rw----"
+                   maxThreads="2"
+                   scheme="http"
+                   secure="false"
+                   encodedSolidusHandling="reject"/>
+
+        <Engine name="Catalina" defaultHost="${HARMONY_NODE_ID}">
+
+            <Host name="${HARMONY_NODE_ID}"
+                  appBase="/usr/lib/harmony-ap/webapps"
+                  createDirs="false"
+                  unpackWARs="false"
+                  autoDeploy="false"
+                  workDir="${HARMONY_SERVER_WORK_DIR}">
+
+                <Alias>localhost</Alias>
+
+                <Valve className="org.apache.catalina.valves.ErrorReportValve"
+                       showReport="false"
+                       showServerInfo="false"
+                />
+
+                <Valve className="org.apache.catalina.valves.RemoteIpValve"
+                       internalProxies="${HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN:-}"
+                       protocolHeader="X-Forwarded-Proto"
+                       portHeader="X-Forwarded-Port"
+                />
+
+                <!-- RemoteIpValve publishes resolved request attributes
+                     before restoring the request. -->
+                <Valve className="org.apache.catalina.valves.AccessLogValve"
+                       requestAttributesEnabled="true"
+                       directory="${HARMONY_SERVER_ACCESS_LOG_DIR}"
+                       prefix="access_log" suffix=".txt"
+                       pattern="%h %l %u %t &quot;%r&quot; %s %b"
+                       maxDays="${HARMONY_SERVER_ACCESS_LOG_MAX_DAYS}"
+                />
+
+                <Context path="">
+                    <Manager pathname=""/>
+                    <JarScanner>
+                        <JarScanFilter defaultTldScan="false"/>
+                    </JarScanner>
+                </Context>
+
+            </Host>
+        </Engine>
+    </Service>
+</Server>

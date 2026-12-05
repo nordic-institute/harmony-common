@@ -8,6 +8,14 @@ plugins {
   id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
+dependencyResolutionManagement {
+  versionCatalogs {
+    create("libs") {
+      from(files("build-logic/gradle/libs.versions.toml"))
+    }
+  }
+}
+
 buildCache {
   local {
     isEnabled = true

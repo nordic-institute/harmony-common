@@ -1,0 +1,153 @@
+#!/bin/bash
+
+[[ -n "${LIB_COMPUTES_SHARED_INCLUDED:-}" ]] && return 0
+
+COMPUTES_SHARED_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)" || return 1
+# shellcheck source=components/shared/overlays/common/usr/lib/component/bin/harmony-database
+source "${COMPUTES_SHARED_LIB_DIR}/harmony-database" || return 1
+readonly COMPUTES_SHARED_LIB_DIR
+readonly LIB_COMPUTES_SHARED_INCLUDED=1
+
+computes_shared::settle_db_url_authority_value() {
+  local key="$1" value="$2" url_key="$3" emit_now="${4:-true}"
+  case "${env_class[${key}]:-}" in
+    operator|legacy)
+      if [[ "${!key}" != "${value}" ]]; then
+        common::die "${key}='${!key}' contradicts ${url_key}, which requires '${value}'. Remove ${key} or make both agree."
+      fi
+      ;;
+    *)
+      unset "env_class[${key}]" "env_origin[${key}]"
+      export "${key}=${value}"
+      if [[ "${emit_now}" == true ]]; then
+        env::emit "${key}" "${value}"
+      fi
+      ;;
+  esac
+}
+
+computes_shared::db_tls_embedded_ca_path() {
+  local datasource="$1" mode="$2" ca_path_variable="$3" ca_payload_variable="$4"
+  database::tls_mode_verifies "${mode}" || return 0
+  if [[ -n "${!ca_payload_variable:-}" ]]; then
+    database::tls_refuse_unembeddable HARMONY_RUNTIME_DIR "${HARMONY_RUNTIME_DIR:-}"
+    database::tls_ca_payload_path "${datasource}" "${HARMONY_RUNTIME_DIR}" || return 1
+    return 0
+  fi
+  [[ -n "${!ca_path_variable:-}" ]] || return 0
+  database::tls_refuse_unembeddable "${ca_path_variable}" "${!ca_path_variable}"
+  printf '%s\n' "${!ca_path_variable}"
+}
+
+computes_shared::db_tls_payload_path_follows() {
+  local datasource="$1" ca_path_variable="$2" ca_payload_variable="$3" payload_file
+  [[ -n "${!ca_payload_variable:-}" ]] || return 0
+  common::refuse_path_beside_payload "${ca_path_variable}" "${ca_payload_variable}"
+  payload_file="$(database::tls_ca_payload_path "${datasource}" "${HARMONY_RUNTIME_DIR}")" || return 1
+  env::emit_superseding "${ca_path_variable}" "${payload_file}"
+}
+
+computes_shared::payload_path_follows() {
+  local path_variable="$1" payload_variable="$2" file="$3"
+  [[ -n "${!payload_variable:-}" ]] || return 0
+  common::refuse_path_beside_payload "${path_variable}" "${payload_variable}"
+  env::emit_superseding "${path_variable}" "${HARMONY_RUNTIME_DIR}/${file}"
+}
+
+computes_shared::compute_logback_payload_path() {
+  computes_shared::payload_path_follows HARMONY_LOGBACK_CONFIG_PATH HARMONY_LOGBACK_CONFIG_B64 logback.xml
+}
+
+computes_shared::compute_db_url() {
+  local ca
+  computes_shared::db_tls_payload_path_follows main HARMONY_DB_TLS_CA_PATH HARMONY_DB_TLS_CA_B64 || return 1
+  if [[ -n "${HARMONY_DB_URL:-}" ]]; then
+    database::url_refuse_tls_parameters HARMONY_DB_URL HARMONY_DB_TLS_MODE HARMONY_DB_TLS_CA_PATH "${HARMONY_DB_URL}"
+    local parsed_output parsed_host parsed_port parsed_schema parsed_type
+    parsed_output="$(database::parse_url "${HARMONY_DB_URL}")" || return 1
+    { read -r parsed_host; read -r parsed_port; read -r parsed_schema; } <<<"${parsed_output}"
+    [[ -n "${parsed_port}" ]] || parsed_port="${DATABASE_DEFAULT_PORT}"
+    parsed_type="$(database::type_from_url "${HARMONY_DB_URL}")" || return 1
+    computes_shared::settle_db_url_authority_value HARMONY_DB_TYPE   "${parsed_type}"   HARMONY_DB_URL
+    computes_shared::settle_db_url_authority_value HARMONY_DB_HOST   "${parsed_host}"   HARMONY_DB_URL
+    computes_shared::settle_db_url_authority_value HARMONY_DB_PORT   "${parsed_port}"   HARMONY_DB_URL
+    computes_shared::settle_db_url_authority_value HARMONY_DB_SCHEMA "${parsed_schema}" HARMONY_DB_URL
+    ca="$(computes_shared::db_tls_embedded_ca_path main "${HARMONY_DB_TLS_MODE:-}" \
+      HARMONY_DB_TLS_CA_PATH HARMONY_DB_TLS_CA_B64)" || return 1
+    if database::tls_composes_provider "${parsed_type}" "${HARMONY_DB_TLS_MODE:-}" "${ca}"; then
+      database::url_refuse_provider_parameters HARMONY_DB_URL "${HARMONY_DB_URL}"
+    fi
+    local url_with_posture
+    url_with_posture="$(database::url_with_tls_params "${HARMONY_DB_URL}" "${parsed_type}" \
+      "${HARMONY_DB_TLS_MODE:-}" "${ca}")" || return 1
+    env::emit HARMONY_DB_URL "${url_with_posture}"
+    return 0
+  fi
+
+  [[ -n "${HARMONY_DB_HOST:-}" ]] || return 0
+  ca="$(computes_shared::db_tls_embedded_ca_path main "${HARMONY_DB_TLS_MODE:-}" \
+    HARMONY_DB_TLS_CA_PATH HARMONY_DB_TLS_CA_B64)" || return 1
+  local db_url
+  db_url="$(database::build_url \
+    "${HARMONY_DB_TYPE:-}" \
+    "${HARMONY_DB_HOST}" \
+    "${HARMONY_DB_PORT:-}" \
+    "${HARMONY_DB_SCHEMA:-}" \
+    "${HARMONY_DB_TLS_MODE:-}" \
+    "${ca}")" || return 1
+  env::emit HARMONY_DB_URL "${db_url}"
+}
+
+computes_shared::compute_db_driver() {
+  [[ -n "${HARMONY_DB_URL:-}" ]] || return 0
+  local db_driver
+  db_driver="$(database::driver_from_url "${HARMONY_DB_URL}")" || return 1
+  computes_shared::settle_db_url_authority_value HARMONY_DB_DRIVER "${db_driver}" HARMONY_DB_URL
+}
+
+computes_shared::compute_tls_flags() {
+  local mode_default="direct"
+  common::emit_default_if_unset HARMONY_SERVER_TLS_MODE "${mode_default}"
+
+  local mode="${HARMONY_SERVER_TLS_MODE:-}"
+  case "${mode}" in
+    direct)
+      common::emit_default_if_unset HARMONY_SERVER_PORT "8443"
+      common::emit_default_if_unset HARMONY_AUTH_CONSOLE_SESSION_COOKIE_SECURE "true"
+      common::emit_forced HARMONY_SERVER_SSL_ENABLED "true" HARMONY_SERVER_TLS_MODE
+      common::emit_forced HARMONY_SERVER_SCHEME "https" HARMONY_SERVER_TLS_MODE
+      common::emit_forced HARMONY_SERVER_SECURE "true" HARMONY_SERVER_TLS_MODE
+      ;;
+    offloaded)
+      common::emit_default_if_unset HARMONY_SERVER_PORT "8080"
+      common::emit_default_if_unset HARMONY_AUTH_CONSOLE_SESSION_COOKIE_SECURE "true"
+      common::emit_forced HARMONY_SERVER_SSL_ENABLED "false" HARMONY_SERVER_TLS_MODE
+      common::emit_forced HARMONY_SERVER_SCHEME "https" HARMONY_SERVER_TLS_MODE
+      common::emit_forced HARMONY_SERVER_SECURE "true" HARMONY_SERVER_TLS_MODE
+      ;;
+    disabled)
+      common::emit_default_if_unset HARMONY_SERVER_PORT "8080"
+      common::emit_default_if_unset HARMONY_AUTH_CONSOLE_SESSION_COOKIE_SECURE "false"
+      common::emit_forced HARMONY_SERVER_SSL_ENABLED "false" HARMONY_SERVER_TLS_MODE
+      common::emit_forced HARMONY_SERVER_SCHEME "http" HARMONY_SERVER_TLS_MODE
+      common::emit_forced HARMONY_SERVER_SECURE "false" HARMONY_SERVER_TLS_MODE
+      ;;
+    *) common::die "computes_shared::compute_tls_flags: unexpected HARMONY_SERVER_TLS_MODE='${mode}'" ;;
+  esac
+}
+
+computes_shared::compute_forwarded_headers() {
+  if [[ "${HARMONY_HTTP_FORWARDED_HEADERS_ENABLED}" != true ]]; then
+    common::emit_forced HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN '' HARMONY_HTTP_FORWARDED_HEADERS_ENABLED
+  fi
+}
+
+computes_shared::compute_access_log_retention() {
+  local days
+  days="$(common::duration_in d "${HARMONY_SERVER_ACCESS_LOG_MAX_AGE}")" || return 1
+  common::emit_forced HARMONY_SERVER_ACCESS_LOG_MAX_DAYS "${days}" HARMONY_SERVER_ACCESS_LOG_MAX_AGE
+}
+
+computes_shared::node_id_is_cluster_placeholder() {
+  [[ "${HARMONY_CLUSTER_ENABLED:-}" == "true" && "${HARMONY_NODE_ID:-}" == "localhost" ]]
+}

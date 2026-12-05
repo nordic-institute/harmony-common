@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Context>
+    <Resource
+        name="jdbc/harmony-smp"
+        auth="Container"
+        type="javax.sql.DataSource"
+        factory="org.niis.harmony.tomcat.HarmonyEnvironmentPasswordDataSourceFactory"
+        maxTotal="${HARMONY_DB_POOL_MAX_SIZE}"
+        maxIdle="${HARMONY_DB_POOL_MAX_IDLE}"
+        minIdle="${HARMONY_DB_POOL_MIN_IDLE}"
+        maxWaitMillis="${HARMONY_DB_POOL_CONNECTION_TIMEOUT_MS}"
+        username="${HARMONY_DB_USER}"
+        passwordVariable="HARMONY_DB_PASSWORD"
+        driverClassName="${HARMONY_DB_DRIVER}"
+        url="${HARMONY_DB_URL}"
+    />
+    <Manager pathname="" />
+</Context>

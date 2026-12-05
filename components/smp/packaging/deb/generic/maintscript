@@ -1,0 +1,12 @@
+# Command       Path                                                        Version     Package
+rm_conffile     /etc/harmony-smp/smp-log4j.properties                       1.4.0~      harmony-smp
+
+rm_conffile     /etc/harmony-smp/tomcat-conf/catalina.policy                3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/catalina.properties            3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/context.xml                    3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/jaspic-providers.xml           3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/jaspic-providers.xsd           3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/logging.properties             3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/tomcat-users.xml               3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/tomcat-users.xsd               3.0.0~      harmony-smp
+rm_conffile     /etc/harmony-smp/tomcat-conf/web.xml                        3.0.0~      harmony-smp

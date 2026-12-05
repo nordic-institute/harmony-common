@@ -20,12 +20,10 @@ object ProcessRunner {
   fun execute(
     command: List<String>,
     workingDir: File? = null,
-    environment: Map<String, String> = emptyMap(),
     timeoutSeconds: Long = Constants.ProcessExecution.DEFAULT_TIMEOUT_SECONDS
   ): Result {
     val processBuilder = ProcessBuilder(command).apply {
       workingDir?.let { directory(it) }
-      if (environment.isNotEmpty()) environment().putAll(environment)
     }
 
     val process = processBuilder.start().also { it.outputStream.close() }

@@ -1,0 +1,38 @@
+#!/bin/bash
+
+set -Eeuo pipefail
+
+PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+readonly PKG_DIR
+# shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+source "${PKG_DIR}/lib/harmony-deb" || exit 1
+readonly COMPONENT="${DEB_PACKAGE#harmony-}"
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-jvm
+source "${PKG_DIR}/lib/harmony-jvm" || exit 1
+
+trap common::report_errexit ERR
+
+readonly COMMON_STAGE="service-launch"
+
+service_launch() {
+  deb::settle_java_runtime
+
+  local -a floor_pointers=()
+  deb::derive_floor_pointers floor_pointers
+  common::resolve_component_env "${COMPONENT}" "${floor_pointers[*]}"
+  deb::require_service_directory "${HARMONY_SERVER_TEMP_DIR}" HARMONY_SERVER_TEMP_DIR
+
+  # shellcheck disable=SC2034 # the launch reads it through the name it is given
+  local -a platform_args=(
+    "-Djava.io.tmpdir=${HARMONY_SERVER_TEMP_DIR}"
+    "-Djava.util.logging.config.file=/var/lib/${DEB_PACKAGE}/tomcat/conf/logging.properties"
+    "-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager"
+    "-Dcatalina.base=/var/lib/${DEB_PACKAGE}/tomcat"
+    "-Dcatalina.home=/usr/lib/${DEB_PACKAGE}/tomcat"
+    -classpath
+    "/usr/lib/${DEB_PACKAGE}/tomcat/bin/bootstrap.jar:/usr/lib/${DEB_PACKAGE}/tomcat/bin/tomcat-juli.jar"
+  )
+  jvm::launch "${COMPONENT}" "${JAVA_HOME}/bin/java" platform_args
+}
+
+service_launch

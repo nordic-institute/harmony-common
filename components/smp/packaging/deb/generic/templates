@@ -1,46 +1,72 @@
-Template: harmony-smp/integratewithsml
-Type: boolean
-Default: true
-Description: Integrate with SML zone?
-
-Template: harmony-smp/smlurl
-Type: string
-Description: Full URL of SML server
-
-Template: harmony-smp/smpurl
-Type: string
-Description: Full URL of this SMP server
-
-Template: harmony-smp/smpip
-Type: string
-Description: IP address of this SMP server
+Template: harmony-smp/reconfigure-notice
+Type: note
+Description: Reconfiguration notice
+  Reconfiguration updates connection parameters and service settings.
+  .
+  Database: if you change connection parameters, ensure the target
+  database is properly set up. The package will not create schemas
+  or run migrations during reconfiguration.
 
 Template: harmony-smp/adminuser
 Type: string
 Default: harmony
-Description: Administator username of this SMP server
+Description: Administrator username
 
 Template: harmony-smp/adminpassword
 Type: password
-Description: Initial administator password of this SMP server
+Description: Administrator initial password
+  Leave blank to generate a random password.
 
 Template: harmony-smp/serverdn
 Type: string
-Description: Distinguished name of generated self-signed server certificate
-  Example: CN=smp.example.com, O=Example Org, C=FI
-  If left blank, CN=<hostname> will be used.
+Description: HTTPS server certificate subject (DN)
+  The distinguished name placed in the TLS certificate this server
+  presents to clients. Use the LDAP DN syntax accepted by keytool, with
+  the most specific relative distinguished name (RDN) first, for example
+  CN=smp.example.org, O=My Organisation, C=FI. Harmony parses the value
+  as an X.500 name and renders it in the JDK's RFC 2253 form, so an
+  equivalent spelling may be displayed differently. Preserve the RDN
+  sequence because changing it changes the X.500 name. Leave blank to use
+  ${default}.
+
+Template: harmony-smp/serversan
+Type: string
+Description: HTTPS server certificate subject alternative name (SAN)
+  The hostnames or IP addresses clients use to reach this server,
+  placed in the TLS certificate so their identity checks pass. Leave
+  blank to use ${default}.
+
+Template: harmony-smp/securitydn
+Type: string
+Description: Metadata signing certificate subject (DN)
+  The distinguished name of the certificate that signs the metadata this
+  SMP publishes. Use the LDAP DN syntax accepted by keytool, with the
+  most specific relative distinguished name (RDN) first, for example
+  CN=My Organisation, O=My Organisation, C=FI. Harmony parses the value
+  as an X.500 name and renders it in the JDK's RFC 2253 form, so an
+  equivalent spelling may be displayed differently. Preserve the RDN
+  sequence because changing it changes the X.500 name. Leave blank to
+  use ${default}.
 
 Template: harmony-smp/tomcatport
 Type: string
 Default: 8443
-Description: Port number of this SMP server
+Description: HTTPS port
+  The port the web server listens on for HTTPS when it terminates TLS
+  itself.
 
 Template: harmony-smp/database-host
 Type: string
 Default: localhost
 Description: Database host
-  Use "localhost" to use local database installed
-  on the same host.
+  Use localhost for a database running on this machine.
+
+Template: harmony-smp/database-type
+Type: select
+Choices: mysql, mariadb
+Default: mysql
+Description: Database server type
+  Both MySQL 8.x and MariaDB 10.6+ are supported.
 
 Template: harmony-smp/database-port
 Type: string
@@ -52,21 +78,22 @@ Template: harmony-smp/database-schema
 Type: string
 Default: harmony_smp
 Description: Database schema name
-  When using a remote database, the schema must exist.
+  When using a remote database, the schema must exist. On a local
+  database the installer creates it under this name.
 
 Template: harmony-smp/database-user
 Type: string
 Default: harmony_smp
 Description: Database user name
   When using a remote database, the database user must exist
-  and have rights to the "${db_schema}" database schema.
+  and have rights to the "${db_schema}" database schema. On a local
+  database the installer creates this user and grants it that schema.
 
 Template: harmony-smp/database-password
 Type: password
-Description: Database user initial password
-  When initializing a local database, leave blank to generate
-  a random password.
-
-Template: harmony-smp/jdbc-url
-Type: string
-Description: Database JDBC URL
+Description: Database user password
+  Leave blank to keep the existing password, or to generate a random
+  one on a fresh installation against a local database. On a remote
+  database a value must be supplied: the installer cannot create the
+  database user on a server it does not control, so a generated random
+  could not match the remote configuration.

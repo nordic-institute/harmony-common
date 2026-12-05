@@ -1,104 +1,361 @@
 #!/bin/bash
 
-# during initial install (preconfigure) it is possible that xmlstarlet is not yet available
-if [[ -x /usr/bin/xmlstarlet ]]; then
-  __xmlstarlet() { xmlstarlet "$@" 2>/dev/null; }
-else
-  __xmlstarlet() { return 1; }
-fi
-__get_prop() { __xmlstarlet sel -t -v "$1" "/etc/harmony-smp/tomcat-conf/$2" || echo "${3:-}"; }
-get_ctx_prop() { __get_prop "/Context/Resource/@$1" context.xml "${2:-}"; }
-get_srv_prop() { __get_prop "//Connector[@SSLEnabled=\"true\"]/@$1" server.xml "${2:-}"; }
+set -eo pipefail
 
+# Source confmodule before `set -u`. debconf in Jammy is not nounset-safe
+# https://salsa.debian.org/pkg-debconf/debconf/-/merge_requests/12
+# shellcheck disable=SC1091 # dpkg's debconf confmodule exists only on the target host, no repo copy to follow
 . /usr/share/debconf/confmodule
-trap db_stop EXIT
 
-if [ "$1" = "configure" ] || [ "$1" = "reconfigure" ]; then
+set -u
+trap 'db_stop 2>/dev/null || true' EXIT
 
-  TOMCAT_PORT=$(get_srv_prop port);
-  [[ -n "$TOMCAT_PORT" ]] && db_set harmony_smp/tomcatport "$TOMCAT_PORT"
-  db_input high harmony-smp/tomcatport
-  db_go
+readonly PACKAGE="harmony-smp"
+readonly SECURITY_DIR="/var/lib/${PACKAGE}/security"
+readonly CREDENTIALS_DIR="${SECURITY_DIR}/credentials"
 
-  db_get harmony-smp/database-user
-  DB_USER=$(get_ctx_prop username "${RET:-harmony_smp}")
-  DB_PASSWORD=$(get_ctx_prop password)
+die() {
+  echo "${PACKAGE}: ERROR: $1" >&2
+  exit 1
+}
 
-  db_get harmony-smp/jdbc-url
-  JDBC_URL=$(get_ctx_prop url "${RET:-jdbc:mysql://localhost:3306/harmony_smp}")
+check_state_file() {
+  [[ -f "${SECURITY_DIR}/$1" ]]
+}
 
-  DB_HOST="localhost"
-  DB_PORT="3306"
-  DB_SCHEMA="harmony_smp"
-  DB_OPT=""
-  pat='^jdbc:mysql://([^/:]*)(:([0-9]+))?(/([^\?]*)(.*))?$'
-  if [[ "$JDBC_URL" =~ $pat ]]; then
-    DB_HOST=${BASH_REMATCH[1]:-$DB_HOST}
-    DB_PORT=${BASH_REMATCH[3]:-$DB_PORT}
-    DB_SCHEMA=${BASH_REMATCH[5]:-$DB_SCHEMA}
-    DB_OPT=${BASH_REMATCH[6]}
+# =============================================================================
+# Drop-in and secrets readers (duplicated from harmony-deb)
+#
+# The config script runs before package files are unpacked on fresh install,
+# so it cannot source harmony-deb. Keep these functions in sync.
+# =============================================================================
 
-    db_beginblock
+readonly DROPIN_CONFIGS_DIR="/etc/systemd/system/${PACKAGE}.service.d"
 
-    db_set harmony-smp/database-host "$DB_HOST"
-    db_input high harmony-smp/database-host
+# Keep in sync with harmony-common:common::log, the shape the readers below
+# report in.
+log() {
+  echo "${PACKAGE}: $1: $2" >&2
+}
 
-    db_set harmony-smp/database-port "$DB_PORT"
-    db_input high harmony-smp/database-port
+# Keep in sync with harmony-deb:deb::parse_dropin_value
+parse_dropin_value() {
+  local quoted="$1" rest="$2" out="" c i closed=0
+  local n="${#rest}"
+  case "${quoted}" in
+    "")
+      [[ "${rest}" != *[[:space:]\"\'\\]* ]] || return 1
+      out="${rest}"
+      ;;
+    "'")
+      [[ "${rest}" == *"'" ]] || return 1
+      out="${rest%\'}"
+      [[ "${out}" != *[\\\']* ]] || return 1
+      ;;
+    '"')
+      i=0
+      while (( i < n )); do
+        c="${rest:i:1}"
+        case "${c}" in
+          "\\")
+            c="${rest:i+1:1}"
+            [[ "${c}" == '"' || "${c}" == "\\" ]] || return 1
+            out+="${c}"
+            (( i += 2 ))
+            ;;
+          '"')
+            (( i + 1 == n )) || return 1
+            closed=1
+            (( i += 1 ))
+            ;;
+          *)
+            out+="${c}"
+            (( i += 1 ))
+            ;;
+        esac
+      done
+      (( closed )) || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  local literal=""
+  i=0
+  n="${#out}"
+  while (( i < n )); do
+    c="${out:i:1}"
+    if [[ "${c}" == "%" ]]; then
+      [[ "${out:i+1:1}" == "%" ]] || return 1
+      (( i += 1 ))
+    fi
+    literal+="${c}"
+    (( i += 1 ))
+  done
+  printf '%s' "${literal}"
+}
 
-    db_set harmony-smp/database-schema "$DB_SCHEMA"
-    db_input high harmony-smp/database-schema
+# Keep in sync with harmony-deb:deb::read_dropin_value
+read_dropin_value() {
+  local file="$1" key="$2"
+  [[ -f "${file}" ]] || return 1
+  local line rest quoted value="" found=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" != Environment=* ]]; then
+      # systemd strips the whitespace around a line and around its =, so
+      # an indented or spaced Environment line assigns too.
+      if [[ "${line}" =~ ^[[:space:]]*Environment[[:space:]]*= && "${line}" == *"${key}="* ]]; then
+        log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+        return 2
+      fi
+      continue
+    fi
+    rest="${line#Environment=}"
+    case "${rest}" in
+      "${key}="*)   quoted=""  ;;
+      "\"${key}="*) quoted='"' ;;
+      "'${key}="*)  quoted="'" ;;
+      *)
+        if [[ "${rest}" == *"${key}="* ]]; then
+          log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+          return 2
+        fi
+        continue
+        ;;
+    esac
+    rest="${rest#*=}"
+    if ! value="$(parse_dropin_value "${quoted}" "${rest}")"; then
+      log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+      return 2
+    fi
+    found=1
+  done < "${file}"
+  (( found )) || return 1
+  printf '%s' "${value}"
+}
 
-    db_endblock
-    db_go
+# Keep in sync with harmony-deb:deb::get_dropin
+get_dropin() {
+  local key="$1"
 
-    db_get harmony-smp/database-host
-    DB_HOST="${RET:-localhost}"
-    db_get harmony-smp/database-port
-    DB_PORT="${RET:-3306}"
-    db_get harmony-smp/database-schema
-    DB_SCHEMA="${RET:-harmony_smp}"
+  local file file_value value="" found=1
+  for file in "${DROPIN_CONFIGS_DIR}"/*.conf; do
+    [[ -e "${file}" ]] || continue
+    if file_value="$(read_dropin_value "${file}" "${key}")"; then
+      value="${file_value}"
+      found=0
+    else
+      (( $? == 1 )) || return 2
+    fi
+  done
 
-    db_set harmony-smp/jdbc-url "jdbc:mysql://$DB_HOST:$DB_PORT/$DB_SCHEMA$DB_OPT"
+  printf '%s' "${value}"
+  return "${found}"
+}
+
+# Keep in sync with harmony-deb:deb::die_on_unreadable_dropin
+die_on_unreadable_dropin() {
+  die "Refusing to continue: an Environment= line of the drop-ins could not be read (see above)."
+}
+
+# Keep in sync with harmony-deb:deb::credential_file and the strip loop with
+# harmony-common:common::password_file_content.
+credential_file() {
+  local name="${1#HARMONY_}"
+  name="${name%_PASSWORD}"
+  name="${name//_/-}"
+  printf '%s/%s.password' "${CREDENTIALS_DIR}" "${name,,}"
+}
+
+# Keep in sync with harmony-deb:deb::get_secret
+get_secret() {
+  local -n ref_config_get_secret_out="$2"
+  ref_config_get_secret_out=''
+
+  local ref_config_get_secret_file ref_config_get_secret_raw=''
+  ref_config_get_secret_file="$(credential_file "$1")"
+  [[ -r "${ref_config_get_secret_file}" ]] || return 0
+  {
+    IFS= read -r -d '' ref_config_get_secret_raw || true
+  } < "${ref_config_get_secret_file}" \
+    || die "Failed to read the credential file ${ref_config_get_secret_file}."
+  while [[ "${ref_config_get_secret_raw}" == *[$'\r\n'] ]]; do
+    ref_config_get_secret_raw="${ref_config_get_secret_raw%[$'\r\n']}"
+  done
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  ref_config_get_secret_out="${ref_config_get_secret_raw}"
+}
+
+# Keep in sync with harmony-deb:deb::get_config
+get_config() {
+  get_dropin "$1"
+}
+
+# Keep in sync with harmony-deb:deb::config_or_empty
+config_or_empty() {
+  local value
+  if value="$(get_config "$1")"; then
+    printf '%s' "${value}"
   else
-    echo "WARN: Unable to parse '$JDBC_URL'" >&2
-    db_set harmony-smp/jdbc-url "$JDBC_URL"
+    (( $? == 1 )) || die_on_unreadable_dropin
+  fi
+}
+
+prompt_debconf_value() {
+  local template="$1" dropin_var="$2" initial="${3:-}" priority="${4:-high}"
+
+  local existing
+  existing="$(config_or_empty "${dropin_var}")" || exit 1
+
+  db_get "${template}"
+  if [[ -z "${RET:-}" ]]; then
+    if [[ -n "${existing}" ]]; then
+      db_set "${template}" "${existing}"
+    elif [[ -n "${initial}" ]]; then
+      db_set "${template}" "${initial}"
+    fi
   fi
 
-  if [[ -n "$DB_USER" ]]; then
-    db_set harmony-smp/database-user "$DB_USER"
+  [[ "${IS_UPGRADE}" == true && -n "${existing}" ]] && return 0
+
+  db_input "${priority}" "${template}" || true
+}
+
+require_debconf_value() {
+  local template="$1" label="$2"
+
+  db_get "${template}"
+  [[ -n "${RET}" ]] || die "${label} is required. Run 'dpkg-reconfigure harmony-smp' to retry."
+}
+
+require_debconf_number() {
+  local template="$1" label="$2"
+
+  require_debconf_value "${template}" "${label}"
+  [[ "${RET}" =~ ^[0-9]+$ ]] || die "${label} must be a number, got: '${RET}'. Run 'dpkg-reconfigure harmony-smp' to retry."
+}
+
+keystore_absent() {
+  local file_prefix="$1"
+
+  ! check_state_file "${file_prefix}.p12" && ! check_state_file "${file_prefix}.jks"
+}
+
+configure_debconf() {
+  local action="$1" old_version="${2:-}"
+
+  local is_fresh=false
+  IS_UPGRADE=false
+  local is_reconf=false
+
+  if [[ "${action}" == "reconfigure" ]]; then
+    is_reconf=true
+  elif [[ -z "${old_version}" ]]; then
+    is_fresh=true
+  else
+    IS_UPGRADE=true
   fi
-  db_subst harmony-smp/database-user db_schema "$DB_SCHEMA"
-  db_input high harmony-smp/database-user
-  db_go
+  readonly IS_UPGRADE
 
-  db_get harmony-smp/database-user
-  if [[ -n "$DB_PASSWORD" && -n "$DB_USER" && "$DB_USER" = "$RET" ]]; then
-    db_set harmony-smp/database-password "$DB_PASSWORD"
+  if [[ "${IS_UPGRADE}" == true ]] && dpkg --compare-versions "${old_version}" lt "3.0.0"; then
+    return 0
   fi
-  db_input high harmony-smp/database-password
-  db_go
 
-  db_input high harmony-smp/serverdn
-  db_input high harmony-smp/integratewithsml
-  db_go
-
-  db_get harmony-smp/integratewithsml
-  USESML="$RET"
-
-  if [ "$USESML" = true ]; then
-    db_beginblock
-    db_input high harmony-smp/smlurl
-    db_input high harmony-smp/smpurl
-    db_input high harmony-smp/smpip
-    db_endblock
+  if [[ "${is_reconf}" == true ]]; then
+    db_title "Harmony SMP - Reconfiguration"
+    db_input high harmony-smp/reconfigure-notice || true
     db_go
   fi
 
-  db_input high harmony-smp/adminuser
-  db_input high harmony-smp/adminpassword
+  if [[ "${is_fresh}" == true ]]; then
+    db_title "Harmony SMP - Administrator"
+    db_beginblock
+    db_input high harmony-smp/adminuser || true
+    db_input high harmony-smp/adminpassword || true
+    db_endblock
+    db_go
+
+    require_debconf_value harmony-smp/adminuser "Administrator username"
+  fi
+
+  db_title "Harmony SMP - TLS"
+  if keystore_absent tls-keystore; then
+    local fqdn san_default
+    fqdn="$(hostname -f 2>/dev/null || hostname)"
+    if [[ "${fqdn}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${fqdn}" == *:* ]]; then
+      san_default="IP:${fqdn}"
+    else
+      san_default="DNS:${fqdn}"
+    fi
+    db_subst harmony-smp/serverdn default "CN=${fqdn}"
+    db_subst harmony-smp/serversan default "${san_default}"
+    prompt_debconf_value harmony-smp/serverdn HARMONY_TLS_CERT_DN
+    prompt_debconf_value harmony-smp/serversan HARMONY_TLS_CERT_SAN
+    db_go
+  fi
+
+  db_title "Harmony SMP - Signing identity"
+  if keystore_absent smp-keystore; then
+    local identity_alias
+    identity_alias="$(config_or_empty HARMONY_IDENTITY_KEY_ALIAS)" || exit 1
+    db_subst harmony-smp/securitydn default "CN=${identity_alias:-selfsigned}"
+    prompt_debconf_value harmony-smp/securitydn HARMONY_IDENTITY_CERT_DN
+    db_go
+  fi
+
+  prompt_debconf_value harmony-smp/tomcatport HARMONY_SERVER_PORT
   db_go
 
-  db_stop
-fi
+  require_debconf_number harmony-smp/tomcatport "Tomcat port"
 
+  db_title "Harmony SMP - Database"
+  prompt_debconf_value harmony-smp/database-host HARMONY_DB_HOST
+  db_go
+
+  require_debconf_value harmony-smp/database-host "Database host"
+  db_get harmony-smp/database-host
+  local db_host="${RET}"
+  local db_priority=high
+  if [[ "${db_host}" == "localhost" ]]; then
+    db_priority=medium
+    db_title "Harmony SMP - Database (advanced)"
+    if [[ "${is_reconf}" == true ]]; then
+      prompt_debconf_value harmony-smp/database-type HARMONY_DB_TYPE "" medium
+    fi
+  else
+    prompt_debconf_value harmony-smp/database-type HARMONY_DB_TYPE
+  fi
+
+  db_beginblock
+  prompt_debconf_value harmony-smp/database-port HARMONY_DB_PORT "" "${db_priority}"
+  prompt_debconf_value harmony-smp/database-schema HARMONY_DB_SCHEMA "" "${db_priority}"
+  db_endblock
+  db_go
+
+  require_debconf_number harmony-smp/database-port "Database port"
+  require_debconf_value harmony-smp/database-schema "Database schema"
+  db_get harmony-smp/database-schema
+  local db_schema="${RET}"
+
+  db_subst harmony-smp/database-user db_schema "${db_schema}"
+  db_beginblock
+  prompt_debconf_value harmony-smp/database-user HARMONY_DB_USER "" "${db_priority}"
+
+  local db_password_secret
+  get_secret HARMONY_DB_PASSWORD db_password_secret
+  if [[ "${IS_UPGRADE}" != true ]] || [[ -z "${db_password_secret}" ]]; then
+    db_input "${db_priority}" harmony-smp/database-password || true
+  fi
+  db_endblock
+  db_go
+
+  require_debconf_value harmony-smp/database-user "Database user"
+}
+
+case "${1:-}" in
+  configure|reconfigure)
+    configure_debconf "$1" "${2:-}"
+    ;;
+
+  *)
+    die "config called with unknown argument '${1:-}'"
+    ;;
+esac

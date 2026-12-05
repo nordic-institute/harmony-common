@@ -1,0 +1,397 @@
+#!/bin/bash
+
+[[ -n "${LIB_COMMON_INCLUDED:-}" ]] && return
+
+if ! COMMON_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; then
+  unset COMMON_LIB_DIR COMMON_PKG_DIR
+  return 1
+fi
+
+if ! COMMON_PKG_DIR="$(cd "${COMMON_LIB_DIR}/.." && pwd)"; then
+  unset COMMON_LIB_DIR COMMON_PKG_DIR
+  return 1
+fi
+
+readonly COMMON_LIB_DIR COMMON_PKG_DIR
+export PATH="${COMMON_PKG_DIR}/bin:${PATH}"
+readonly LIB_COMMON_INCLUDED=1
+
+common::log() {
+  local lvl="${1:-INFO}" msg="${2:-}"; shift 2 || true
+  local stg="${COMMON_STAGE:-}"
+  local nid="${HARMONY_NODE_ID:-}"
+
+  if command -v harmony-log &>/dev/null; then
+    harmony-log "${lvl}" "${nid}" "${stg}" "${msg}"
+  else
+    echo "[${lvl}] [${nid}] [${stg}] ${msg}" >&2
+  fi
+}
+
+common::die() {
+  common::log ERROR "$1";
+  exit 1;
+}
+
+common::report_errexit() {
+  local status=$?
+  [[ "$-" == *e* ]] || return 0
+  common::log ERROR "Ended with status ${status} in ${FUNCNAME[1]:-the top level} at ${BASH_SOURCE[1]:-$0}:${BASH_LINENO[0]}: ${BASH_COMMAND}"
+}
+
+common::resignal() {
+  local sig="$1"
+  trap - "${sig}"
+  kill -s "${sig}" "$$"
+}
+
+common::db_client_command() {
+  local role="$1"
+  local family="mysql"
+
+  if command -v mariadb >/dev/null 2>&1; then
+    family="mariadb"
+  fi
+
+  case "${role}:${family}" in
+    sql:mariadb)   printf 'mariadb' ;;
+    sql:mysql)     printf 'mysql' ;;
+    admin:mariadb) printf 'mariadb-admin' ;;
+    admin:mysql)   printf 'mysqladmin' ;;
+    *) common::die "common::db_client_command: unknown role '${role}' (sql or admin)" ;;
+  esac
+}
+
+common::normalize_boolean() {
+  local v="${1,,}"
+  case "${v}" in
+    true|yes|on|1)   echo "true";  return 0 ;;
+    false|no|off|0)  echo "false"; return 0 ;;
+    *)               return 1 ;;
+  esac
+}
+
+common::emit_if_unset() {
+  local key="$1" value="$2"
+
+  [[ -z "${!key+set}" ]] || return 0
+  [[ -n "${value}" ]] || return 0
+
+  env::emit "${key}" "${value}"
+}
+
+common::emit_default_if_unset() {
+  local key="$1" value="$2"
+  local saved_class="${env_emit_class}" saved_origin="${env_emit_origin}"
+
+  env_emit_class="default"
+  env_emit_origin=""
+  common::emit_if_unset "${key}" "${value}"
+  env_emit_class="${saved_class}"
+  env_emit_origin="${saved_origin}"
+}
+
+common::emit_forced() {
+  local key="$1" value="$2" public_row="$3"
+  case "${env_class[${key}]:-}" in
+    operator|legacy)
+      common::die "${key} is derived from ${public_row} and cannot be set: set ${public_row} instead."
+      ;;
+    *) env::emit "${key}" "${value}" ;;
+  esac
+}
+
+common::refuse_path_beside_payload() {
+  local path_var="$1" payload_var="$2"
+
+  [[ -n "${!payload_var:-}" ]] || return 0
+  local class="${env_class[${path_var}]:-}"
+
+  if [[ "${class}" == operator || "${class}" == legacy ]]; then
+    common::die "Refusing to start: ${path_var} and ${payload_var} are both set. A payload decodes under the runtime directory and the path follows it: unset ${path_var}, or deliver the file at ${path_var} and unset ${payload_var}."
+  fi
+}
+
+common::duration_in() {
+  local unit="$1" text="$2" magnitude source_unit ratio
+  local LC_ALL=C
+  local -A factors=([ms]=1 [s]=1000 [m]=60000 [h]=3600000 [d]=86400000)
+
+  case "${unit}" in
+    ms|s|m|h|d) ;;
+    *) common::die "Unknown duration unit '${unit}'." ;;
+  esac
+
+  [[ "${text}" =~ ^([0-9]+)\ ?(ms|s|m|h|d)$ ]] \
+    || common::die "Invalid duration '${text}'."
+
+  magnitude="${BASH_REMATCH[1]}"
+  source_unit="${BASH_REMATCH[2]}"
+  magnitude="${magnitude#"${magnitude%%[!0]*}"}"
+  magnitude="${magnitude:-0}"
+
+  # shellcheck disable=SC2071 # equal-length decimal strings compared before arithmetic can overflow
+  if (( ${#magnitude} > 19 )) || \
+     { (( ${#magnitude} == 19 )) && [[ "${magnitude}" > 9223372036854775807 ]]; }; then
+    common::die "Duration '${text}' exceeds the supported magnitude."
+  fi
+
+  magnitude=$((10#${magnitude}))
+
+  if (( factors[${source_unit}] >= factors[${unit}] )); then
+    ratio=$(( factors[${source_unit}] / factors[${unit}] ))
+    (( magnitude <= 9223372036854775807 / ratio )) \
+      || common::die "Duration '${text}' overflows ${unit}."
+    printf '%s' "$(( magnitude * ratio ))"
+  else
+    ratio=$(( factors[${unit}] / factors[${source_unit}] ))
+    (( magnitude % ratio == 0 )) \
+      || common::die "${text} is not a whole number of ${unit}."
+    printf '%s' "$(( magnitude / ratio ))"
+  fi
+}
+
+common::derive_node_id() {
+  [[ -z "${HARMONY_NODE_ID:-}" ]] || return 1
+
+  HARMONY_NODE_ID="${HOSTNAME,,}"
+  HARMONY_NODE_ID="${HARMONY_NODE_ID//[_.]/-}"
+  export HARMONY_NODE_ID
+
+  return 0
+}
+
+common::resolve_component_env() {
+  local component="$1"
+  local injected="${2:-}"
+
+  local resolve_args=(resolve --component "${component}")
+
+  if common::derive_node_id; then
+    resolve_args+=(--derived HARMONY_NODE_ID)
+  fi
+  local name
+  for name in ${injected}; do
+    resolve_args+=(--derived "${name}")
+  done
+
+  local resolved kv
+  resolved="$(mktemp)"
+  if ! harmony-env "${resolve_args[@]}" > "${resolved}"; then
+    rm -f "${resolved}"
+    common::die "harmony-env resolve failed, refusing to start"
+  fi
+  while IFS= read -r -d '' kv; do
+    # shellcheck disable=SC2163 # each record is a KEY=VALUE assignment, not a variable name
+    export "${kv}"
+  done < "${resolved}"
+  rm -f "${resolved}"
+  [[ "${HARMONY_RESOLVE_DONE:-}" == "1" ]] \
+    || common::die "resolve did not complete (HARMONY_RESOLVE_DONE missing), refusing to start"
+}
+
+common::property_environment_slot() {
+  local -n ref_common_property_environment_slot_out="$2"
+  ref_common_property_environment_slot_out="${1//[.-]/_}"
+  ref_common_property_environment_slot_out="${ref_common_property_environment_slot_out^^}"
+}
+
+common::translate_row_property_keys() {
+  local -a ref_common_translate_row_property_keys_tokens=()
+  local -n ref_common_translate_row_property_keys_keys="$2"
+
+  ref_common_translate_row_property_keys_keys=()
+  read -ra ref_common_translate_row_property_keys_tokens <<< "$1"
+
+  (( ${#ref_common_translate_row_property_keys_tokens[@]} >= 2 )) || return 0
+
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  case "${ref_common_translate_row_property_keys_tokens[0]}" in
+    Prefixed)    ref_common_translate_row_property_keys_keys=("${ref_common_translate_row_property_keys_tokens[@]:2:1}") ;;
+    MappedValue) ref_common_translate_row_property_keys_keys=("${ref_common_translate_row_property_keys_tokens[@]: -1}") ;;
+    MultiTarget) ref_common_translate_row_property_keys_keys=("${ref_common_translate_row_property_keys_tokens[@]:1}") ;;
+    *)           ref_common_translate_row_property_keys_keys=("${ref_common_translate_row_property_keys_tokens[@]:1:1}") ;;
+  esac
+}
+
+common::password_file_content() {
+  local ref_common_password_file_content_file="$1"
+  local -n ref_common_password_file_content_out="$2"
+
+  local ref_common_password_file_content_raw=''
+  {
+    IFS= read -r -d '' ref_common_password_file_content_raw || true
+  } < "${ref_common_password_file_content_file}" \
+    || common::die "Failed to read the password file. [file=${ref_common_password_file_content_file}]"
+
+  while [[ "${ref_common_password_file_content_raw}" == *[$'\r\n'] ]]; do
+    ref_common_password_file_content_raw="${ref_common_password_file_content_raw%[$'\r\n']}"
+  done
+
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  ref_common_password_file_content_out="${ref_common_password_file_content_raw}"
+  [[ -n "${ref_common_password_file_content_raw}" ]]
+}
+
+common::secret_env_value() {
+  local ref_common_secret_env_value_name="$1" ref_common_secret_env_value_companion="${1}_FILE"
+  local -n ref_common_secret_env_value_out="$2"
+
+  ref_common_secret_env_value_out=''
+  if [[ -n "${!ref_common_secret_env_value_name:-}" ]]; then
+    # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+    ref_common_secret_env_value_out="${!ref_common_secret_env_value_name}"
+    return 0
+  fi
+
+  [[ -n "${!ref_common_secret_env_value_companion:-}" ]] || return 0
+  [[ -r "${!ref_common_secret_env_value_companion}" ]] \
+    || common::die "${ref_common_secret_env_value_companion} target not readable: '${!ref_common_secret_env_value_companion}'."
+
+  common::password_file_content "${!ref_common_secret_env_value_companion}" "$2" || true
+}
+
+common::decode_base64_to_file() {
+  local payload="$1" dest_path="$2"
+
+  local dest_dir
+  dest_dir="$(dirname "${dest_path}")"
+  [[ -d "${dest_dir}" ]] || common::die "The destination directory '${dest_dir}' does not exist."
+  [[ -w "${dest_dir}" ]] || common::die "The destination directory '${dest_dir}' is not writable."
+
+  local tmp
+  tmp="$(mktemp "${dest_path}.XXXXXX")" \
+    || common::die "Cannot create the temporary file next to '${dest_path}'."
+
+  base64 -d <<< "${payload}" > "${tmp}" \
+    || { rm -f "${tmp}"; common::die "Cannot decode the base64 payload for '${dest_path}'."; }
+
+  mv -f "${tmp}" "${dest_path}"
+}
+
+common::materialize_store_payload() {
+  local payload="$1" dest_path="$2" label="$3"
+
+  [[ -n "${payload}" ]] || return 0
+
+  local dest_dir
+  dest_dir="$(dirname "${dest_path}")"
+  [[ -d "${dest_dir}" ]] || common::die "The destination directory '${dest_dir}' does not exist."
+  [[ -w "${dest_dir}" ]] || common::die "The destination directory '${dest_dir}' is not writable."
+  if [[ -e "${dest_path}" || -L "${dest_path}" ]] && [[ ! -f "${dest_path}" ]]; then
+    common::die "The ${label} payload cannot be published at '${dest_path}': the name is taken by something that is not a regular file."
+  fi
+
+  local tmp
+  tmp="$(mktemp "${dest_path}.XXXXXX")" \
+    || common::die "Cannot create the temporary file next to '${dest_path}'."
+  if ! base64 -d <<< "${payload}" > "${tmp}"; then
+    rm -f "${tmp}"
+    common::die "Cannot decode the base64 payload for '${dest_path}'."
+  fi
+
+  if [[ -f "${dest_path}" ]]; then
+    local comparison=0
+    cmp -s "${tmp}" "${dest_path}" || comparison=$?
+    case "${comparison}" in
+      0)
+        rm -f "${tmp}"
+        common::log INFO "${label} from operator Base64 is already the file at ${dest_path}, left as it is"
+        return 0
+        ;;
+      1) ;;
+      *)
+        rm -f "${tmp}"
+        common::die "Cannot compare the ${label} payload with the file at '${dest_path}'."
+        ;;
+    esac
+  fi
+
+  if ! mv -f "${tmp}" "${dest_path}"; then
+    rm -f "${tmp}"
+    common::die "Cannot publish the ${label} payload at '${dest_path}'."
+  fi
+  common::log INFO "${label} from operator Base64, materialized at ${dest_path}"
+}
+
+common_private_runtime_dir=""
+common::private_runtime_directory() {
+  local operation="$1"
+
+  common_private_runtime_dir="$(mktemp -d)" \
+    || common::die "Cannot create a private runtime directory for the ${operation}."
+
+  export HARMONY_RUNTIME_DIR="${common_private_runtime_dir}"
+}
+
+common::remove_private_runtime_directory() {
+  [[ -n "${common_private_runtime_dir}" ]] || return 0
+
+  rm -rf "${common_private_runtime_dir}"
+}
+
+common::materialize_db_tls_ca_payload() {
+  local deb_platform="$1"
+  if [[ "${deb_platform}" == true ]]; then
+    deb::refuse_base64_payloads HARMONY_DB_TLS_CA_B64
+    return 0
+  fi
+
+  [[ -n "${HARMONY_DB_TLS_CA_B64:-}" ]] || return 0
+
+  common::decode_base64_to_file "${HARMONY_DB_TLS_CA_B64}" "${HARMONY_DB_TLS_CA_PATH}"
+  common::log INFO "Database CA from operator Base64, materialized at ${HARMONY_DB_TLS_CA_PATH}"
+}
+
+common::require_db_coordinates() {
+  local operation="$1" missing=() var
+  for var in HARMONY_DB_URL HARMONY_DB_HOST HARMONY_DB_PORT HARMONY_DB_USER; do
+    if [[ -z "${!var:-}" ]]; then
+      missing+=("${var}")
+    fi
+  done
+  local db_password_value
+  common::secret_env_value HARMONY_DB_PASSWORD db_password_value
+  if [[ -z "${db_password_value}" ]]; then
+    missing+=(HARMONY_DB_PASSWORD)
+  fi
+  if (( ${#missing[@]} > 0 )); then
+    common::die "Database coordinates are incomplete for the ${operation}: ${missing[*]} must be set. Run this tool under the same environment the service uses."
+  fi
+}
+
+common::wait_for_resolved_database() {
+  harmony-database \
+    --mode wait-for-db \
+    --stage "${COMMON_STAGE}" \
+    --db-host "${HARMONY_DB_HOST}" \
+    --db-port "${HARMONY_DB_PORT}" \
+    --db-user "${HARMONY_DB_USER}"
+}
+
+common::link_directory_defaults() {
+  local source_dir="$1" dest_dir="$2" label="${3:-defaults}"
+
+  if [[ ! -d "${source_dir}" ]]; then
+    common::log DEBUG "Source directory '${source_dir}' does not exist, skipping ${label} linking"
+    return 0
+  fi
+
+  if [[ ! -d "${dest_dir}" ]]; then
+    common::log WARN "Destination directory '${dest_dir}' does not exist, skipping ${label} linking"
+    return 0
+  fi
+
+  local src name
+  for src in "${source_dir}"/*; do
+    [[ -e "${src}" ]] || continue
+    name="$(basename "${src}")"
+
+    if [[ ! -e "${dest_dir}/${name}" ]]; then
+      ln -sfT "${src}" "${dest_dir}/${name}" || return
+      common::log DEBUG "Linked ${label}: ${name}"
+    else
+      common::log DEBUG "Already present, skipping ${label}: ${name}"
+    fi
+  done
+}

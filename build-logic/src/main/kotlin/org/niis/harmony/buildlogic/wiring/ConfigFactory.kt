@@ -27,10 +27,6 @@ import java.io.File
 
 object ConfigFactory {
 
-  // ---------------------------------------------------------------------------
-  // Public factory methods
-  // ---------------------------------------------------------------------------
-
   fun createBuildConfig(project: Project): BuildConfig {
     val resolver = PropertyResolver(project, component = null)
 
@@ -83,10 +79,6 @@ object ConfigFactory {
       vendor = vendorConfig
     )
   }
-
-  // ---------------------------------------------------------------------------
-  // Sub-config factories
-  // ---------------------------------------------------------------------------
 
   private fun createCompileConfig(
     project: Project,
@@ -188,6 +180,9 @@ object ConfigFactory {
     val provenanceEnabled = resolver.boolean("docker.provenanceEnabled")
       .orElse(Constants.BuildDefaults.DEFAULT_DOCKER_PROVENANCE_ENABLED)
 
+    val cacheEnabled = resolver.boolean("docker.cache")
+      .orElse(Constants.BuildDefaults.DEFAULT_DOCKER_CACHE_ENABLED)
+
     val baseImageDigests = resolver.string("docker.baseImageDigests")
       .map { json ->
         val digests: Map<String, String?> = Mappers.json.readValue(json)
@@ -207,6 +202,7 @@ object ConfigFactory {
       trackBase = trackBase,
       pullPolicy = pullPolicy,
       provenanceEnabled = provenanceEnabled,
+      cacheEnabled = cacheEnabled,
       baseImageDigests = baseImageDigests
     )
   }
@@ -265,10 +261,6 @@ object ConfigFactory {
     )
   }
 
-  // ---------------------------------------------------------------------------
-  // Helpers
-  // ---------------------------------------------------------------------------
-
   private fun resolveVendorNotation(
     resolver: PropertyResolver,
     dependency: String,
@@ -307,10 +299,6 @@ object ConfigFactory {
     return File(userHome, ".gnupg").absolutePath
   }
 
-  // ---------------------------------------------------------------------------
-  // Path helpers
-  // ---------------------------------------------------------------------------
-
   private fun stagingManifestPath(component: String): String =
     "components/$component/manifest.yml"
 
@@ -319,10 +307,6 @@ object ConfigFactory {
 
   private fun dockerImageNameForComponent(component: String): String =
     "niis/harmony-${component.sanitize()}"
-
-  // ---------------------------------------------------------------------------
-  // Property resolver
-  // ---------------------------------------------------------------------------
 
   private class PropertyResolver(
     private val project: Project,

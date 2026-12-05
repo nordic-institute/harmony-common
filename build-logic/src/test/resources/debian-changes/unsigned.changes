@@ -1,0 +1,26 @@
+Format: 1.8
+Date: Wed, 28 Jan 2026 10:51:09 +0200
+Source: harmony-smp
+Binary: harmony-smp
+Built-For-Profiles: derivative.ubuntu noudeb
+Architecture: all
+Version: 1.0.0-0
+Distribution: stable
+Urgency: medium
+Maintainer: Nordic Institute for Interoperability Solutions (NIIS) <edelivery@niis.org>
+Changed-By: Nordic Institute for Interoperability Solutions (NIIS) <edelivery@niis.org>
+Description:
+ harmony-smp - Harmony eDelivery Access - Service Metadata Publisher (SMP)
+Changes:
+ harmony-smp (1.0.0-0) stable; urgency=medium
+ .
+   * Test fixture entry
+Checksums-Sha1:
+ 82a208aebb95353ef2c98383cebc84088624c966 99751096 harmony-smp_1.0.0-0_all.deb
+ 9b5b37fc7f2d865011cfc0575338e33542547835 5458 harmony-smp_1.0.0-0_arm64.buildinfo
+Checksums-Sha256:
+ 6f8143f89ea5833722ba0a040f16f57f0c5d6b37dad7a9a9bdc06759bef944e4 99751096 harmony-smp_1.0.0-0_all.deb
+ 7e1f064f50a2710ed96ac49e8b83d579fc4bb08fef5ddb4c83d57295788cd465 5458 harmony-smp_1.0.0-0_arm64.buildinfo
+Files:
+ 71a39675cf664ddd4a99184b0235283a 99751096 web optional harmony-smp_1.0.0-0_all.deb
+ 1acfea86f6c9bcf2ce9a58a1f30b2544 5458 web optional harmony-smp_1.0.0-0_arm64.buildinfo

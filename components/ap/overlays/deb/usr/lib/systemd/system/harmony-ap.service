@@ -1,0 +1,43 @@
+[Unit]
+Description=Harmony eDelivery Access - Access Point
+After=network-online.target mysql.service mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+TasksMax=infinity
+
+RuntimeDirectory=harmony-ap
+RuntimeDirectoryMode=0750
+
+# Every JVM decodes its environment and its arguments with the process locale.
+# LC_ALL, not LANG, so a host locale not generated cannot pull it to ASCII.
+Environment=LC_ALL=C.UTF-8
+
+ExecStartPre=/usr/lib/harmony-ap/bin/harmony-service-init
+
+ExecStart=/usr/lib/harmony-ap/bin/harmony-service-launch
+
+SyslogIdentifier=harmony-ap
+
+ExecStartPost=/usr/lib/harmony-ap/bin/harmony-service-ready
+
+User=harmony-ap
+Group=harmony-ap
+UMask=0027
+TimeoutStartSec=300
+TimeoutStopSec=120
+RestartSec=30
+Restart=on-failure
+# On SIGTERM the JVM exits with 143, which is the clean status of a stop.
+SuccessExitStatus=143
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/harmony-ap /var/log/harmony-ap
+
+[Install]
+WantedBy=multi-user.target

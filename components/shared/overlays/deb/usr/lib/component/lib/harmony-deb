@@ -1,0 +1,901 @@
+#!/bin/bash
+
+[[ -n "${LIB_DEB_INCLUDED:-}" ]] && return
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "$(dirname "${BASH_SOURCE[0]}")/harmony-common" || return 1
+readonly DEB_PACKAGE="${COMMON_PKG_DIR##*/}"
+readonly LIB_DEB_INCLUDED=1
+
+readonly DEB_MARKER_DIR="/var/lib/${DEB_PACKAGE}"
+# shellcheck disable=SC2034 # read by the sourcing postinst, service-init and harmony-migrate
+readonly DEB_MIGRATION_MARKER_FILE="${DEB_MARKER_DIR}/.migration-3.0.0-backup-path"
+# shellcheck disable=SC2034 # read by the sourcing harmony-migrate
+readonly DEB_MIGRATION_BACKUP_ROOT="/var/backups/${DEB_PACKAGE}"
+readonly DEB_SECURITY_DIR="/var/lib/${DEB_PACKAGE}/security"
+readonly DEB_CREDENTIALS_DIR="${DEB_SECURITY_DIR}/credentials"
+
+readonly DEB_DROPIN_CONFIGS_DIR="/etc/systemd/system/${DEB_PACKAGE}.service.d"
+readonly DEB_DROPIN_HARMONY_FILE="${DEB_DROPIN_CONFIGS_DIR}/10-debconf.conf"
+# shellcheck disable=SC2034 # written into the debconf dropin by the sourcing postinst
+readonly DEB_DROPIN_HARMONY_HEADER="[Service]
+# Harmony installation answers, written by the ${DEB_PACKAGE} package.
+# Do not edit: this file is rewritten on reconfigure and upgrade.
+# For custom overrides create /etc/systemd/system/${DEB_PACKAGE}.service.d/90-operator.conf
+# then run: systemctl daemon-reload
+"
+
+readonly DEB_DB_CHARSET="utf8mb4"
+readonly DEB_DB_COLLATION="utf8mb4_bin"
+
+deb::java_release_major() {
+  local home="$1" key value
+  [[ -r "${home}/release" ]] || return 1
+  while IFS='=' read -r key value; do
+    [[ "${key}" == JAVA_VERSION ]] || continue
+    value="${value%\"}"
+    value="${value#\"}"
+    printf '%s' "${value%%.*}"
+    return 0
+  done < "${home}/release"
+  return 1
+}
+
+deb::locate_java_home() {
+  local major="$1"
+  local -a candidates=()
+  local java_bin
+
+  if java_bin="$(command -v java 2>/dev/null)"; then
+    candidates+=("${java_bin}")
+  fi
+  while IFS= read -r java_bin; do
+    [[ -n "${java_bin}" ]] && candidates+=("${java_bin}")
+  done < <(update-alternatives --list java 2>/dev/null || true)
+  for java_bin in /usr/lib/jvm/*/bin/java; do
+    [[ -x "${java_bin}" ]] && candidates+=("${java_bin}")
+  done
+
+  local -A judged=()
+  local home declared
+  for java_bin in "${candidates[@]}"; do
+    java_bin="$(readlink -f "${java_bin}")" || continue
+    home="${java_bin%/bin/java}"
+    [[ -z "${judged[${home}]:-}" ]] || continue
+    judged["${home}"]=1
+    declared="$(deb::java_release_major "${home}")" || continue
+    if [[ "${declared}" == "${major}" ]]; then
+      printf '%s' "${home}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+deb::settle_java_runtime() {
+  if [[ -z "${JAVA_HOME:-}" ]]; then
+    JAVA_HOME="$(deb::locate_java_home 21)" \
+      || common::die "Java 21 is required and no installed runtime provides it. Install openjdk-21-jre-headless (any package that provides java21-runtime-headless serves), or point JAVA_HOME at a Java 21 installation in a drop-in under /etc/systemd/system/${DEB_PACKAGE}.service.d/ and run systemctl daemon-reload."
+    export JAVA_HOME
+  fi
+  export PATH="${JAVA_HOME}/bin:${PATH}"
+}
+
+deb::require_jq_for_json_logging() {
+  [[ "${HARMONY_LOG_SHELL_FORMAT:-}" == json ]] || return 0
+  command -v jq >/dev/null 2>&1 && return 0
+
+  echo "${DEB_PACKAGE}: ERROR: HARMONY_LOG_SHELL_FORMAT=json needs the jq command, which is not installed. Install jq (the package recommends it), or set HARMONY_LOG_SHELL_FORMAT to plain or structured." >&2
+  exit 1
+}
+
+deb::prepare_service_directory() {
+  local dir="$1" variable="$2" user
+  if [[ ! -e "${dir}" ]]; then
+    user="$(id -un)"
+    install -d -m 0750 "${dir}" \
+      || common::die "Cannot create the directory '${dir}' as ${user}: prepare it writable by the service user, declaring it under ReadWritePaths= in a drop-in when it lies outside the unit's writable paths, or point ${variable} at a directory it can write."
+    return 0
+  fi
+  deb::require_service_directory "${dir}" "${variable}"
+}
+
+deb::require_service_directory() {
+  local dir="$1" variable="$2" user
+  [[ -d "${dir}" && -w "${dir}" && -x "${dir}" ]] && return 0
+  user="$(id -un)"
+  common::die "The directory '${dir}' is not a directory writable and traversable by ${user}: fix its ownership or mode, declare it under ReadWritePaths= when it lies outside the unit's writable paths, or point ${variable} elsewhere."
+}
+
+deb::refuse_base64_payloads() {
+  local refusals=() name channel
+  for name in "$@"; do
+    [[ -n "${!name:-}" ]] || continue
+    channel="$(deb::base64_payload_channel "${name}")" || return 1
+    refusals+=("${name} is set: ${channel} instead.")
+  done
+
+  deb::refuse_listed_base64_payloads "${refusals[@]}"
+}
+
+deb::refuse_listed_base64_payloads() {
+  (( $# > 0 )) || return 0
+
+  local refusal
+  for refusal in "$@"; do
+    common::log ERROR "${refusal}"
+  done
+  common::die "Base64 payload variables are a container image channel and this package cannot decode them. Clear the variables listed above and use the channel named beside each one."
+}
+
+deb::refuse_db_tls_payloads_in_dropins() {
+  local refusals=() name value
+  for name in "$@"; do
+    if value="$(deb::get_config "${name}")"; then
+      [[ -n "${value}" ]] || continue
+      refusals+=("${name} is set: $(deb::db_tls_payload_channel "${name}") instead.")
+    else
+      (( $? == 1 )) || deb::die_on_unreadable_dropin
+    fi
+  done
+
+  deb::refuse_listed_base64_payloads "${refusals[@]}"
+}
+
+deb::db_tls_payload_channel() {
+  printf 'place the CA file on this host and point %s at it' "${1/_B64/_PATH}"
+}
+
+deb::assert_service_user() {
+  getent passwd "${DEB_PACKAGE}" >/dev/null \
+    || common::die "The service user ${DEB_PACKAGE} does not exist. It is declared in /usr/lib/sysusers.d/${DEB_PACKAGE}.conf and created by systemd-sysusers when the package is configured, so a host without that tool cannot configure this package."
+
+  local service_uid service_gid
+  service_uid="$(id -u "${DEB_PACKAGE}")" \
+    || common::die "Cannot read the uid of the service user ${DEB_PACKAGE}."
+  service_gid="$(id -g "${DEB_PACKAGE}")" \
+    || common::die "Cannot read the primary group of the service user ${DEB_PACKAGE}."
+
+  [[ "${service_uid}" -ne 0 ]] \
+    || common::die "The service user ${DEB_PACKAGE} must not have uid 0 (root). Fix the account and configure the package again."
+  [[ "${service_gid}" -ne 0 ]] \
+    || common::die "The service user ${DEB_PACKAGE} must not have root as its primary group. Fix the account and configure the package again."
+}
+
+# MariaDB names itself in its version string and MySQL never does.
+deb::detect_local_db_type() {
+  local client="$1" version
+  version="$("${client}" -u root -s -N -e "SELECT VERSION()")" \
+    || common::die "Cannot read the version of the local database server as root. Ensure the database server's root user uses auth_socket or configure access manually."
+  if [[ "${version,,}" == *mariadb* ]]; then
+    printf 'mariadb'
+  else
+    printf 'mysql'
+  fi
+}
+
+deb::record_detected_db_type() {
+  local template="$1" key="$2" detected="$3" fallback="$4"
+  local answered seen
+  db_get "${template}"
+  answered="${RET:-}"
+  db_fget "${template}" seen
+  seen="${RET:-false}"
+  if [[ "${seen}" == true && "${answered}" != "${detected}" ]]; then
+    common::log WARN "The ${key} answer '${answered}' does not match the local database server, which is ${detected}. The installer records '${detected}' in its package-generated configuration. A later operator drop-in remains final."
+  fi
+  db_set "${template}" "${detected}"
+  deb::dropin_if_differs "${key}" "${detected}" "${fallback}"
+}
+
+deb::validate_db_identifier() {
+  [[ "$1" =~ ^[A-Za-z0-9_]+$ ]] || common::die "Invalid database identifier: '$1' (allowed: [A-Za-z0-9_]+)"
+}
+
+deb::escape_db_string() {
+  local escaped="$1"
+
+  escaped="${escaped//\\/\\\\}"
+  escaped="${escaped//\'/\'\'}"
+  escaped="${escaped//$'\0'/\\0}"
+  escaped="${escaped//$'\n'/\\n}"
+  escaped="${escaped//$'\r'/\\r}"
+  escaped="${escaped//$'\x1a'/\\Z}"
+
+  printf '%s' "${escaped}"
+}
+
+deb::assert_local_db_root_access() {
+  local client="$1"
+  "${client}" -u root -e "SELECT 1" &>/dev/null \
+    || common::die "Cannot connect to the local database as root. Ensure the database server's root user uses auth_socket or configure access manually."
+}
+
+deb::load_local_db_tzinfo() {
+  local engine="$1" client="$2" admin="$3"
+  local marker_file="${DEB_MARKER_DIR}/.tzinfo_loaded"
+
+  [[ -f "${marker_file}" ]] && return 0
+
+  # MariaDB dropped the mysql-named link of the time-zone loader in 11.x.
+  local svc tzinfo_tool
+  case "${engine}" in
+    mysql)   svc="mysql";   tzinfo_tool="mysql_tzinfo_to_sql" ;;
+    mariadb) svc="mariadb"; tzinfo_tool="mariadb-tzinfo-to-sql" ;;
+    *) common::die "deb::load_local_db_tzinfo: unsupported engine '${engine}' (expected mysql or mariadb)" ;;
+  esac
+
+  local -a load_status=()
+  # shellcheck disable=SC2312 # the status of each element is read from PIPESTATUS right after
+  if "${tzinfo_tool}" /usr/share/zoneinfo 2>/dev/null | "${client}" -u root mysql >&2; then
+    load_status=("${PIPESTATUS[@]}")
+  else
+    load_status=("${PIPESTATUS[@]}")
+  fi
+  if (( load_status[0] != 0 || load_status[1] != 0 )); then
+    common::log ERROR "Loading the time zone tables failed: ${tzinfo_tool} ended with status ${load_status[0]} and the database client with status ${load_status[1]}."
+    return 1
+  fi
+
+  local status
+  systemctl restart "${svc}" || {
+    status=$?
+    common::log ERROR "Restarting ${svc} after loading the time zone tables ended with status ${status}."
+    return 1
+  }
+  "${admin}" -w -s -u root ping &>/dev/null || {
+    status=$?
+    common::log ERROR "The local database did not answer after its restart: the database admin client ended with status ${status}."
+    return 1
+  }
+  touch "${marker_file}" || {
+    status=$?
+    common::log ERROR "Cannot write ${marker_file}: touch ended with status ${status}."
+    return 1
+  }
+}
+
+deb::create_local_db_schema() {
+  local schema="$1" client="$2"
+  deb::validate_db_identifier "${schema}"
+
+  local schema_exists
+  schema_exists="$("${client}" -w -s -N -e "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='${schema}'")" \
+    || common::die "Failed to query the database for schema '${schema}'"
+  if [[ -z "${schema_exists}" ]]; then
+    common::log INFO "Creating database schema ${schema}"
+    "${client}" >&2 <<SQL || return 1
+CREATE SCHEMA \`${schema}\`;
+ALTER SCHEMA \`${schema}\` charset=${DEB_DB_CHARSET} collate=${DEB_DB_COLLATION};
+SQL
+  fi
+}
+
+deb::setup_local_db() {
+  local schema="$1" user="$2" password="$3" engine="$4" client="$5" admin="$6"
+
+  deb::assert_local_db_root_access "${client}" || return 1
+  deb::load_local_db_tzinfo "${engine}" "${client}" "${admin}" || return 1
+  deb::create_local_db_schema "${schema}" "${client}" || return 1
+  deb::setup_local_db_user "${schema}" "${user}" "${password}" "${client}"
+}
+
+deb::wait_for_database() {
+  local host="$1" port="$2" user="$3"
+
+  harmony-database \
+    --mode wait-for-db \
+    --stage "${COMMON_STAGE}" \
+    --db-host "${host}" \
+    --db-port "${port}" \
+    --db-user "${user}"
+}
+
+deb::prepare_file() {
+  local file="$1" owner="$2" mode="$3"
+  local umask_val="${4:-022}"
+  local initial_content="${5:-}"
+
+  if [[ ! -f "${file}" ]]; then
+    mkdir -p "$(dirname "${file}")" || return 1
+    (umask "${umask_val}"; printf '%s' "${initial_content}" >"${file}") || return 1
+    common::log INFO "Created ${file}"
+  fi
+
+  chown "${owner}" "${file}" || return 1
+  chmod "${mode}" "${file}"
+}
+
+deb::upsert_keyvalue() {
+  local file="$1" key="$2" value="${3:-}" escaped
+
+  [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || common::die "Invalid key name: '${key}'"
+  [[ "${value}" != *$'\n'* ]] || common::die "Value for key '${key}' contains newlines"
+
+  escaped="${value//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  escaped="${escaped//%/%%}"
+  deb::delete_keyvalue "${file}" "${key}" || return 1
+  printf 'Environment="%s=%s"\n' "${key}" "${escaped}" >> "${file}"
+}
+
+deb::delete_keyvalue() {
+  local file="$1" key="$2"
+
+  sed -i "/^Environment=[\"']\?${key}=/d" "${file}"
+}
+
+# systemd.syntax(7) "Quoting" applies its C-style escape table inside single
+# quotes too, and systemd.exec(5) expands specifiers over the whole value.
+deb::parse_dropin_value() {
+  local quoted="$1" rest="$2" out="" c i closed=0
+  local n="${#rest}"
+  case "${quoted}" in
+    "")
+      [[ "${rest}" != *[[:space:]\"\'\\]* ]] || return 1
+      out="${rest}"
+      ;;
+    "'")
+      [[ "${rest}" == *"'" ]] || return 1
+      out="${rest%\'}"
+      [[ "${out}" != *[\\\']* ]] || return 1
+      ;;
+    '"')
+      i=0
+      while (( i < n )); do
+        c="${rest:i:1}"
+        case "${c}" in
+          "\\")
+            c="${rest:i+1:1}"
+            [[ "${c}" == '"' || "${c}" == "\\" ]] || return 1
+            out+="${c}"
+            (( i += 2 ))
+            ;;
+          '"')
+            (( i + 1 == n )) || return 1
+            closed=1
+            (( i += 1 ))
+            ;;
+          *)
+            out+="${c}"
+            (( i += 1 ))
+            ;;
+        esac
+      done
+      (( closed )) || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  local literal=""
+  i=0
+  n="${#out}"
+  while (( i < n )); do
+    c="${out:i:1}"
+    if [[ "${c}" == "%" ]]; then
+      [[ "${out:i+1:1}" == "%" ]] || return 1
+      (( i += 1 ))
+    fi
+    literal+="${c}"
+    (( i += 1 ))
+  done
+  printf '%s' "${literal}"
+}
+
+deb::read_dropin_value() {
+  local file="$1" key="$2"
+  [[ -f "${file}" ]] || return 1
+  local line rest quoted value="" found=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" != Environment=* ]]; then
+      # systemd strips the whitespace around a line and around its =.
+      if [[ "${line}" =~ ^[[:space:]]*Environment[[:space:]]*= && "${line}" == *"${key}="* ]]; then
+        common::log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+        return 2
+      fi
+      continue
+    fi
+    rest="${line#Environment=}"
+    case "${rest}" in
+      "${key}="*)   quoted=""  ;;
+      "\"${key}="*) quoted='"' ;;
+      "'${key}="*)  quoted="'" ;;
+      *)
+        if [[ "${rest}" == *"${key}="* ]]; then
+          common::log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+          return 2
+        fi
+        continue
+        ;;
+    esac
+    rest="${rest#*=}"
+    if ! value="$(deb::parse_dropin_value "${quoted}" "${rest}")"; then
+      common::log ERROR "Unsupported Environment= form for ${key} in ${file}: one assignment per line, quoted when it carries spaces or quotes."
+      return 2
+    fi
+    found=1
+  done < "${file}"
+  (( found )) || return 1
+  printf '%s' "${value}"
+}
+
+# Files apply in lexicographic order and the last assignment wins, an empty one
+# included, systemd's own merge rule.
+deb::get_dropin() {
+  local key="$1"
+
+  local file file_value value="" found=1
+  for file in "${DEB_DROPIN_CONFIGS_DIR}"/*.conf; do
+    [[ -e "${file}" ]] || continue
+    if file_value="$(deb::read_dropin_value "${file}" "${key}")"; then
+      value="${file_value}"
+      found=0
+    else
+      (( $? == 1 )) || return 2
+    fi
+  done
+
+  printf '%s' "${value}"
+  return "${found}"
+}
+
+deb::die_on_unreadable_dropin() {
+  common::die "Refusing to continue: an Environment= line of the drop-ins could not be read (see above)."
+}
+
+deb::set_dropin() {
+  local key="$1" value="${2:-}"
+
+  deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" "${key}" "${value}" || return 1
+
+  local file override_val
+  for file in "${DEB_DROPIN_CONFIGS_DIR}"/*.conf; do
+    [[ -e "${file}" ]] || continue
+    [[ "${file##*/}" > "10-debconf.conf" ]] || continue
+    if override_val="$(deb::read_dropin_value "${file}" "${key}")"; then
+      if [[ "${override_val}" != "${value}" ]]; then
+        common::log WARN "${key}: value '${value}' will be overridden by '${override_val}' from ${file##*/}"
+        common::log WARN "    Remove ${key} from ${file##*/} and run 'systemctl daemon-reload' for the change to take effect."
+        break
+      fi
+    else
+      (( $? == 1 )) || deb::die_on_unreadable_dropin
+    fi
+  done
+}
+
+deb::clear_dropin() {
+  deb::delete_keyvalue "${DEB_DROPIN_HARMONY_FILE}" "$1"
+}
+
+deb::dropin_if_differs() {
+  local key="$1" value="$2" template_default="$3"
+
+  if [[ -n "${template_default}" && "${value}" == "${template_default}" ]]; then
+    deb::clear_dropin "${key}" || return 1
+    return 0
+  fi
+
+  deb::set_dropin "${key}" "${value}"
+}
+
+deb::credential_file() {
+  local name="${1#HARMONY_}"
+  name="${name%_PASSWORD}"
+  name="${name//_/-}"
+  printf '%s/%s.password' "${DEB_CREDENTIALS_DIR}" "${name,,}"
+}
+
+deb::get_secret() {
+  local -n ref_deb_get_secret_out="$2"
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  ref_deb_get_secret_out=''
+
+  local ref_deb_get_secret_file
+  ref_deb_get_secret_file="$(deb::credential_file "$1")"
+  [[ -r "${ref_deb_get_secret_file}" ]] || return 0
+  common::password_file_content "${ref_deb_get_secret_file}" "$2" || true
+}
+
+deb::set_secret() {
+  local key="$1" value="${2:-}"
+
+  if [[ -z "${value}" ]]; then
+    common::log WARN "Empty value for '${key}'. Skipping"
+    return 0
+  fi
+  [[ "${value}" != *$'\n'* ]] || common::die "Value for key '${key}' contains newlines"
+
+  local file
+  file="$(deb::credential_file "${key}")"
+  rm -f "${file}"
+  deb::prepare_file "${file}" "root:${DEB_PACKAGE}" 0640 027 "${value}"
+}
+
+deb::clear_secret() {
+  local file
+  file="$(deb::credential_file "$1")"
+  rm -f "${file}"
+}
+
+deb::derive_floor_pointers() {
+  local -n ref_deb_derive_floor_pointers_published="$1"
+  ref_deb_derive_floor_pointers_published=()
+
+  local ref_deb_derive_floor_pointers_key ref_deb_derive_floor_pointers_companion ref_deb_derive_floor_pointers_file
+  for ref_deb_derive_floor_pointers_key in HARMONY_DB_PASSWORD HARMONY_SCHEDULER_DB_PASSWORD; do
+    ref_deb_derive_floor_pointers_companion="${ref_deb_derive_floor_pointers_key}_FILE"
+    [[ -z "${!ref_deb_derive_floor_pointers_key+set}" && -z "${!ref_deb_derive_floor_pointers_companion+set}" ]] || continue
+    ref_deb_derive_floor_pointers_file="$(deb::credential_file "${ref_deb_derive_floor_pointers_key}")"
+    [[ -f "${ref_deb_derive_floor_pointers_file}" ]] || continue
+    export "${ref_deb_derive_floor_pointers_companion}=${ref_deb_derive_floor_pointers_file}"
+    ref_deb_derive_floor_pointers_published+=("${ref_deb_derive_floor_pointers_companion}")
+  done
+}
+
+deb::generate_missing_secret() {
+  local key="$1" label="$2"
+
+  local existing_secret
+  deb::get_secret "${key}" existing_secret
+  [[ -z "${existing_secret}" ]] || return 0
+
+  local value
+  value="$(deb::generate_password)" || common::die "Password generation failed. [key=${key}]"
+  deb::set_secret "${key}" "${value}"
+  common::log INFO "Generated ${label} password."
+}
+
+deb::generate_password() {
+  local length=24
+  local -a lower=( {a..z} ) upper=( {A..Z} ) digit=( {0..9} )
+  local -a special=( '~' '`' '!' '@' '#' '$' '%' '^' '&' '*' '(' ')' '_' '+' '=' '{' '[' '}' ']' '|' ';' ':' ',' '.' '<' '>' '?' '/' "\\" "'" '"' '-' )
+  local -a all=( "${lower[@]}" "${upper[@]}" "${digit[@]}" "${special[@]}" )
+
+  local -a chars=()
+  local drawn
+  drawn="$(shuf --random-source=/dev/urandom -n 1 -e "${lower[@]}")" || return 1
+  chars+=("${drawn}")
+  drawn="$(shuf --random-source=/dev/urandom -n 1 -e "${upper[@]}")" || return 1
+  chars+=("${drawn}")
+  drawn="$(shuf --random-source=/dev/urandom -n 1 -e "${digit[@]}")" || return 1
+  chars+=("${drawn}")
+  drawn="$(shuf --random-source=/dev/urandom -n 1 -e "${special[@]}")" || return 1
+  chars+=("${drawn}")
+  drawn="$(shuf --random-source=/dev/urandom -r -n "$((length - ${#chars[@]}))" -e "${all[@]}")" || return 1
+  local -a rest=()
+  mapfile -t rest <<< "${drawn}"
+  chars+=("${rest[@]}")
+  drawn="$(shuf --random-source=/dev/urandom -e "${chars[@]}")" || return 1
+  mapfile -t chars <<< "${drawn}"
+
+  printf '%s' "${chars[@]}"
+  printf '\n'
+}
+
+deb::collect_admin_answers() {
+  local admin_user template_default admin_password
+  db_get "${DEB_PACKAGE}/adminuser" || return 1
+  admin_user="${RET:-}"
+  db_metaget "${DEB_PACKAGE}/adminuser" default || return 1
+  template_default="${RET:-}"
+  if [[ -n "${admin_user}" ]]; then
+    deb::dropin_if_differs HARMONY_AUTH_CONSOLE_ADMIN_USERNAME "${admin_user}" "${template_default}" || return 1
+  fi
+
+  db_get "${DEB_PACKAGE}/adminpassword" || return 1
+  admin_password="${RET:-}"
+  if [[ -n "${admin_password}" ]]; then
+    rm -f "${DEB_CREDENTIALS_DIR}/admin-password.preset" || return 1
+    deb::prepare_file "${DEB_CREDENTIALS_DIR}/admin-password.preset" "${DEB_PACKAGE}:${DEB_PACKAGE}" 0600 077 "${admin_password}" || return 1
+    return 0
+  fi
+
+  local cred_file="${DEB_CREDENTIALS_DIR}/initial-admin-credentials"
+  common::log INFO "No administrator password was given, so one is generated at the first service start."
+  common::log INFO "  After that start, read the credentials with: cat ${cred_file} (requires root permissions)"
+  common::log INFO "  After noting them down, delete the file for security: rm ${cred_file}"
+}
+
+deb::get_config() {
+  deb::get_dropin "$1"
+}
+
+deb::config_or_empty() {
+  local value
+  if value="$(deb::get_config "$1")"; then
+    printf '%s' "${value}"
+  else
+    (( $? == 1 )) || deb::die_on_unreadable_dropin
+  fi
+}
+
+# db_metaget runs at statement level, never inside a command substitution, so
+# the confmodule protocol stays well-ordered.
+deb::effective_db_value() {
+  local -n ref_deb_effective_db_value_out="$1"
+  local ref_deb_effective_db_value_key="$2" ref_deb_effective_db_value_template="$3" ref_deb_effective_db_value_rc=0
+  ref_deb_effective_db_value_out="$(deb::get_config "${ref_deb_effective_db_value_key}")" || ref_deb_effective_db_value_rc=$?
+  if (( ref_deb_effective_db_value_rc == 1 )); then
+    db_metaget "${ref_deb_effective_db_value_template}" default || return 1
+    # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+    ref_deb_effective_db_value_out="${RET:-}"
+  elif (( ref_deb_effective_db_value_rc != 0 )); then
+    deb::die_on_unreadable_dropin
+  fi
+}
+
+deb::settle_db_tls_rows() {
+  local main_host="$1" scheduler_host_name="${2:-}" scheduler_url_name="${3:-}" scheduler_mode_name="${4:-}"
+  local main_url scheduler_host="" scheduler_url="" main_local=false scheduler_local
+  main_url="$(deb::config_or_empty HARMONY_DB_URL)" || return 1
+  if [[ -n "${scheduler_mode_name}" ]]; then
+    scheduler_host="$(deb::config_or_empty "${scheduler_host_name}")" || return 1
+    scheduler_url="$(deb::config_or_empty "${scheduler_url_name}")" || return 1
+  fi
+
+  if [[ "${main_host}" == localhost && -z "${main_url}" ]]; then
+    main_local=true
+    deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" HARMONY_DB_TLS_MODE preferred || return 1
+  else
+    deb::clear_dropin HARMONY_DB_TLS_MODE || return 1
+  fi
+  [[ -n "${scheduler_mode_name}" ]] || return 0
+
+  if [[ -n "${scheduler_url}" ]]; then
+    scheduler_local=false
+  elif [[ -n "${scheduler_host}" ]]; then
+    scheduler_local=false
+    [[ "${scheduler_host}" != localhost ]] || scheduler_local=true
+  else
+    scheduler_local="${main_local}"
+  fi
+
+  if [[ "${scheduler_local}" == "${main_local}" ]]; then
+    deb::clear_dropin "${scheduler_mode_name}"
+  elif [[ "${scheduler_local}" == true ]]; then
+    deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" "${scheduler_mode_name}" preferred
+  else
+    deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" "${scheduler_mode_name}" verify-full
+  fi
+}
+
+deb::read_main_environment() {
+  local ref_deb_read_main_environment_pid="$1"
+  local -n ref_deb_read_main_environment_selected="$2"
+  local ref_deb_read_main_environment_fd ref_deb_read_main_environment_record ref_deb_read_main_environment_name
+  ref_deb_read_main_environment_selected=()
+  # The group keeps the stderr redirection to the open alone: a bare exec
+  # carrying both redirections would leave stderr silenced in this shell.
+  { exec {ref_deb_read_main_environment_fd}< "/proc/${ref_deb_read_main_environment_pid}/environ"; } 2>/dev/null || return 1
+  while IFS= read -r -d '' -u "${ref_deb_read_main_environment_fd}" ref_deb_read_main_environment_record; do
+    ref_deb_read_main_environment_name="${ref_deb_read_main_environment_record%%=*}"
+    case "${ref_deb_read_main_environment_name}" in
+      HARMONY_RESOLVE_DONE | HARMONY_SERVER_LOCAL_SOCKET_PATH | HARMONY_SERVER_READINESS_PATH)
+        # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+        ref_deb_read_main_environment_selected["${ref_deb_read_main_environment_name}"]="${ref_deb_read_main_environment_record#*=}"
+        ;;
+      *)
+        ;;
+    esac
+  done
+  exec {ref_deb_read_main_environment_fd}<&-
+}
+
+# /proc/<pid>/environ is the environment block of the process's exec, not the
+# live state of a shell.
+deb::wait_for_main_environment() {
+  local main_pid="$1" turns=0 name
+  local -A main_env=()
+  while true; do
+    if [[ ! -e "/proc/${main_pid}" ]]; then
+      common::log ERROR "The main process ended before it carried the launcher's resolved environment. The lines above name the cause."
+      return 1
+    fi
+    if ! deb::read_main_environment "${main_pid}" main_env; then
+      if [[ -e "/proc/${main_pid}" ]]; then
+        common::die "Cannot read the environment of the main process ${main_pid} at /proc/${main_pid}/environ."
+      fi
+      continue
+    fi
+    if [[ "${main_env[HARMONY_RESOLVE_DONE]:-}" == 1 ]]; then
+      for name in HARMONY_SERVER_LOCAL_SOCKET_PATH HARMONY_SERVER_READINESS_PATH; do
+        [[ -n "${main_env[${name}]:-}" ]] \
+          || common::die "The main process carries the launcher's resolved environment without a value for ${name}."
+      done
+      export HARMONY_SERVER_LOCAL_SOCKET_PATH="${main_env[HARMONY_SERVER_LOCAL_SOCKET_PATH]}"
+      export HARMONY_SERVER_READINESS_PATH="${main_env[HARMONY_SERVER_READINESS_PATH]}"
+      common::log INFO "The main process carries the launcher's resolved environment."
+      return 0
+    fi
+    (( turns > 0 )) || common::log INFO "Waiting for the main process to carry the launcher's resolved environment."
+    turns=$(( turns + 1 ))
+    sleep 1
+  done
+}
+
+# Runs as the unit's ExecStartPost. systemd does not end this process when the
+# main process dies.
+deb::wait_until_serving() {
+  local socket="$1" path="$2" main_pid="$3"
+  local url="http://localhost${path}"
+
+  local code
+  while true; do
+    code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' --unix-socket "${socket}" "${url}" 2>/dev/null || true)"
+    case "${code}" in
+      2??)
+        common::log INFO "The application answers at ${path} over ${socket} (HTTP ${code}). The unit is active."
+        return 0
+        ;;
+      *) ;;
+    esac
+    if ! kill -0 "${main_pid}" 2>/dev/null; then
+      common::log ERROR "The JVM ended before the application answered at ${path}. The lines above name the cause."
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+deb::privileged_stage() {
+  local current_user_id="$1" service_user_id="$2" second_stage="$3"
+
+  if [[ "${current_user_id}" == "0" && "${second_stage}" == false ]]; then
+    printf 'root'
+  elif [[ "${current_user_id}" == "${service_user_id}" && "${second_stage}" == true ]]; then
+    printf 'service'
+  else
+    printf 'refused'
+  fi
+}
+
+# Neither EnvironmentFile= nor PassEnvironment= appears in what systemd reports
+# as the unit's own Environment.
+deb::refuse_unreproduced_environment_channels() {
+  local operation="$1" environment_files pass_environment
+  environment_files="$(systemctl show -p EnvironmentFiles --value "${DEB_PACKAGE}.service")"
+  [[ -z "${environment_files}" ]] \
+    || common::die "The ${DEB_PACKAGE} service unit sets EnvironmentFile=, which this tool does not read. Move the HARMONY_ values it carries into Environment= lines in a dropin under /etc/systemd/system/${DEB_PACKAGE}.service.d, then re-run the ${operation}."
+
+  pass_environment="$(systemctl show -p PassEnvironment --value "${DEB_PACKAGE}.service")"
+  [[ -z "${pass_environment}" ]] \
+    || common::die "The ${DEB_PACKAGE} service unit sets PassEnvironment=, which this tool does not read. Move the HARMONY_ values it carries into Environment= lines in a dropin under /etc/systemd/system/${DEB_PACKAGE}.service.d, then re-run the ${operation}."
+}
+
+deb::service_account_command() {
+  local -n ref_deb_service_account_command_command="$1"
+  local ref_deb_service_account_command_service_user_id="$2" ref_deb_service_account_command_service_group_id
+  ref_deb_service_account_command_service_group_id="$(id -g "${DEB_PACKAGE}")" \
+    || common::die "The ${DEB_PACKAGE} service account has no group: the package is not installed on this host."
+
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  ref_deb_service_account_command_command=(
+    setpriv
+    --reuid "${ref_deb_service_account_command_service_user_id}"
+    --regid "${ref_deb_service_account_command_service_group_id}"
+    --init-groups
+    --reset-env
+    --no-new-privs
+    --
+  )
+}
+
+# systemd prints an environment property as space-separated NAME=VALUE tokens,
+# quoting and escaping them exactly as its own shell_maybe_quote writes them.
+deb::decode_systemd_environment_list() {
+  local ref_deb_decode_systemd_environment_list_list="$1"
+  local -n ref_deb_decode_systemd_environment_list_decoded="$2"
+  local ref_deb_decode_systemd_environment_list_operation="$3"
+  ref_deb_decode_systemd_environment_list_decoded=()
+
+  local ref_deb_decode_systemd_environment_list_length="${#ref_deb_decode_systemd_environment_list_list}" ref_deb_decode_systemd_environment_list_index=0
+  local ref_deb_decode_systemd_environment_list_token ref_deb_decode_systemd_environment_list_character ref_deb_decode_systemd_environment_list_octal
+  while (( ref_deb_decode_systemd_environment_list_index < ref_deb_decode_systemd_environment_list_length )); do
+    if [[ "${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:1}" == " " ]]; then
+      (( ++ref_deb_decode_systemd_environment_list_index ))
+      continue
+    fi
+
+    ref_deb_decode_systemd_environment_list_token=""
+    if [[ "${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:1}" != '"' ]]; then
+      while (( ref_deb_decode_systemd_environment_list_index < ref_deb_decode_systemd_environment_list_length )) && [[ "${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:1}" != " " ]]; do
+        ref_deb_decode_systemd_environment_list_token+="${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:1}"
+        (( ++ref_deb_decode_systemd_environment_list_index ))
+      done
+      ref_deb_decode_systemd_environment_list_decoded+=("${ref_deb_decode_systemd_environment_list_token}")
+      continue
+    fi
+
+    (( ++ref_deb_decode_systemd_environment_list_index ))
+    while (( ref_deb_decode_systemd_environment_list_index < ref_deb_decode_systemd_environment_list_length )); do
+      ref_deb_decode_systemd_environment_list_character="${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:1}"
+      if [[ "${ref_deb_decode_systemd_environment_list_character}" == '"' ]]; then
+        (( ++ref_deb_decode_systemd_environment_list_index ))
+        break
+      fi
+      if [[ "${ref_deb_decode_systemd_environment_list_character}" != "\\" ]]; then
+        ref_deb_decode_systemd_environment_list_token+="${ref_deb_decode_systemd_environment_list_character}"
+        (( ++ref_deb_decode_systemd_environment_list_index ))
+        continue
+      fi
+      (( ++ref_deb_decode_systemd_environment_list_index ))
+      ref_deb_decode_systemd_environment_list_character="${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:1}"
+      case "${ref_deb_decode_systemd_environment_list_character}" in
+        '"'|"\\"|'`'|'$') ref_deb_decode_systemd_environment_list_token+="${ref_deb_decode_systemd_environment_list_character}" ;;
+        a) ref_deb_decode_systemd_environment_list_token+=$'\a' ;;
+        b) ref_deb_decode_systemd_environment_list_token+=$'\b' ;;
+        f) ref_deb_decode_systemd_environment_list_token+=$'\f' ;;
+        n) ref_deb_decode_systemd_environment_list_token+=$'\n' ;;
+        r) ref_deb_decode_systemd_environment_list_token+=$'\r' ;;
+        t) ref_deb_decode_systemd_environment_list_token+=$'\t' ;;
+        v) ref_deb_decode_systemd_environment_list_token+=$'\v' ;;
+        [0-7])
+          ref_deb_decode_systemd_environment_list_octal="${ref_deb_decode_systemd_environment_list_list:ref_deb_decode_systemd_environment_list_index:3}"
+          [[ "${ref_deb_decode_systemd_environment_list_octal}" =~ ^[0-7]{3}$ ]] \
+            || common::die "The ${DEB_PACKAGE} service environment carries an incomplete octal escape this tool cannot read. Simplify the value in its dropin, then re-run the ${ref_deb_decode_systemd_environment_list_operation}."
+          printf -v ref_deb_decode_systemd_environment_list_character '%b' "\\${ref_deb_decode_systemd_environment_list_octal}"
+          ref_deb_decode_systemd_environment_list_token+="${ref_deb_decode_systemd_environment_list_character}"
+          (( ref_deb_decode_systemd_environment_list_index += 2 ))
+          ;;
+        *)
+          common::die "The ${DEB_PACKAGE} service environment carries an escape this tool does not know. Simplify the value in its dropin, then re-run the ${ref_deb_decode_systemd_environment_list_operation}."
+          ;;
+      esac
+      (( ++ref_deb_decode_systemd_environment_list_index ))
+    done
+    ref_deb_decode_systemd_environment_list_decoded+=("${ref_deb_decode_systemd_environment_list_token}")
+  done
+}
+
+# systemd delivers the manager's own block first, the unit's Environment= over
+# it, then the names UnsetEnvironment= removes.
+deb::compose_service_environment() {
+  local ref_deb_compose_service_environment_floor_pointers_name="$1" ref_deb_compose_service_environment_operation="$2"
+  local ref_deb_compose_service_environment_manager_list ref_deb_compose_service_environment_unit_list ref_deb_compose_service_environment_unset_list
+  ref_deb_compose_service_environment_manager_list="$(systemctl show -p Environment --value)"
+  ref_deb_compose_service_environment_unit_list="$(systemctl show -p Environment --value "${DEB_PACKAGE}.service")"
+  ref_deb_compose_service_environment_unset_list="$(systemctl show -p UnsetEnvironment --value "${DEB_PACKAGE}.service")"
+
+  local -a ref_deb_compose_service_environment_manager_entries=() ref_deb_compose_service_environment_unit_entries=() ref_deb_compose_service_environment_unset_entries=()
+  deb::decode_systemd_environment_list "${ref_deb_compose_service_environment_manager_list}" ref_deb_compose_service_environment_manager_entries "${ref_deb_compose_service_environment_operation}"
+  deb::decode_systemd_environment_list "${ref_deb_compose_service_environment_unit_list}" ref_deb_compose_service_environment_unit_entries "${ref_deb_compose_service_environment_operation}"
+  deb::decode_systemd_environment_list "${ref_deb_compose_service_environment_unset_list}" ref_deb_compose_service_environment_unset_entries "${ref_deb_compose_service_environment_operation}"
+
+  local -A ref_deb_compose_service_environment_composed=()
+  local ref_deb_compose_service_environment_entry ref_deb_compose_service_environment_name
+  for ref_deb_compose_service_environment_entry in "${ref_deb_compose_service_environment_manager_entries[@]}" "${ref_deb_compose_service_environment_unit_entries[@]}"; do
+    ref_deb_compose_service_environment_composed["${ref_deb_compose_service_environment_entry%%=*}"]="${ref_deb_compose_service_environment_entry#*=}"
+  done
+  for ref_deb_compose_service_environment_name in "${!ref_deb_compose_service_environment_composed[@]}"; do
+    export "${ref_deb_compose_service_environment_name}=${ref_deb_compose_service_environment_composed[${ref_deb_compose_service_environment_name}]}"
+  done
+
+  for ref_deb_compose_service_environment_entry in "${ref_deb_compose_service_environment_unset_entries[@]}"; do
+    ref_deb_compose_service_environment_name="${ref_deb_compose_service_environment_entry%%=*}"
+    if [[ "${ref_deb_compose_service_environment_entry}" == *=* && "${!ref_deb_compose_service_environment_name-}" != "${ref_deb_compose_service_environment_entry#*=}" ]]; then
+      continue
+    fi
+    unset "${ref_deb_compose_service_environment_name}"
+  done
+
+  export LC_ALL=C.UTF-8
+
+  # No empty element reaches PATH, where it would name the working directory.
+  local ref_deb_compose_service_environment_service_path="${PATH-}"
+  [[ -n "${ref_deb_compose_service_environment_service_path}" ]] \
+    || ref_deb_compose_service_environment_service_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  export PATH="${COMMON_PKG_DIR}/bin:${ref_deb_compose_service_environment_service_path}"
+
+  deb::derive_floor_pointers "${ref_deb_compose_service_environment_floor_pointers_name}"
+}
+
+deb::require_service_stopped() {
+  local operation="$1" state
+  if ! state=$(systemctl show -p ActiveState --value "${DEB_PACKAGE}"); then
+    common::die "Cannot determine whether ${DEB_PACKAGE} is stopped. Check systemctl status ${DEB_PACKAGE} before re-running the ${operation}."
+  fi
+  if [[ "${state}" != inactive && "${state}" != failed ]]; then
+    common::die "The ${DEB_PACKAGE} service is not confirmed stopped (ActiveState=${state:-unknown}). Stop it on every node (systemctl stop ${DEB_PACKAGE}), then re-run the ${operation}."
+  fi
+}
+
