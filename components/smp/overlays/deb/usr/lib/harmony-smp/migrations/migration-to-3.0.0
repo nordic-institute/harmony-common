@@ -1,0 +1,202 @@
+#!/bin/bash
+
+MIGRATION_3_0_0_ADAPTER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+readonly MIGRATION_3_0_0_ADAPTER_LIB_DIR
+# shellcheck source=components/shared/overlays/common/usr/lib/component/migrations/migration-to-3.0.0-secrets
+source "${MIGRATION_3_0_0_ADAPTER_LIB_DIR}/migration-to-3.0.0-secrets" || return 1
+
+# The path the 2.x installation kept its configuration under.
+readonly MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME="/etc/harmony-smp"
+readonly MIGRATION_3_0_0_ADAPTER_LIVE_TREE="/etc/harmony-smp"
+readonly MIGRATION_3_0_0_ADAPTER_UNIT_DEFAULTS="/etc/default/harmony-smp"
+
+migration_3_0_0_adapter::prepare_package() {
+  deb::prepare_file "${DEB_DROPIN_HARMONY_FILE}" root:root 0644 022 "${DEB_DROPIN_HARMONY_HEADER}"
+}
+
+# The lines the 2.x installer wrote into setenv.sh across the admitted versions.
+# shellcheck disable=SC2016 # the lines are literal text of a 2.x file, compared and never expanded
+# shellcheck disable=SC2034 # migration_3_0_0_secrets::refuse_foreign_setenv_lines reads this array through its name
+readonly MIGRATION_3_0_0_ADAPTER_INSTALLER_SETENV_LINES=(
+  '#!/bin/bash'
+  'export JAVA_HOME="/usr/lib/jvm/java-11-openjdk-amd64"'
+  "export JAVA_HOME=\"\$(update-java-alternatives -l | grep java-1.11 | head -n 1 | tr -s ' ' | cut -d ' ' -f 3)\""
+  'export JAVA_OPTS="$JAVA_OPTS -Djavax.net.ssl.trustStore=/etc/harmony-smp/tls-truststore.p12 -Djavax.net.ssl.trustStorePassword='
+)
+
+migration_3_0_0_adapter::origin_config() {
+  printf '%s%s' "${1%/}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+}
+
+migration_3_0_0_adapter::origin_home() {
+  printf '%s' "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+}
+
+# The 2.x installer reset its own password answer once it had written
+# context.xml.
+migration_3_0_0_adapter::origin_database_password() {
+  local ref_migration_3_0_0_adapter_origin_database_password_origin="${1%/}"
+  migration_3_0_0_secrets::extract_xml_attr \
+    "${ref_migration_3_0_0_adapter_origin_database_password_origin}${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}/tomcat-conf/context.xml" \
+    "password" "$2"
+}
+
+# A 2.x JDBC URL that names no sslMode left the driver its default, which
+# negotiates TLS and verifies nothing.
+migration_3_0_0_adapter::origin_tls_posture() {
+  local url="$1" mode="preferred"
+  if [[ "${url}" =~ [?\&]sslMode=([^\&]*) ]]; then
+    mode="${BASH_REMATCH[1],,}"
+  fi
+  case "${mode}" in
+    verify_ca)       printf 'verify-ca' ;;
+    verify_identity) printf 'verify-full' ;;
+    *)               printf '%s' "${mode}" ;;
+  esac
+}
+
+migration_3_0_0_adapter::refuse_differing_database_value() {
+  local what="$1" variable="$2" origin_value="$3"
+  [[ "${origin_value}" != "${!variable:-}" ]] || return 0
+  migration_3_0_0_secrets::operator_decided "${variable}" && return 0
+  migration_3_0_0_secrets::refuse "refuse database ${what}: the 2.x installation used [${origin_value}] and this environment gives [${!variable:-}]. Declare ${variable} to decide the value."
+}
+
+# shellcheck disable=SC2034 # the locals below are output parameters, the migration helpers fill them in through namerefs
+migration_3_0_0_adapter::refuse_differing_database() {
+  local context_xml="$1"
+  [[ -f "${context_xml}" ]] \
+    || migration_3_0_0_secrets::fatal "The 2.x database settings cannot be read: '${context_xml}' is missing from the 2.x configuration. Nothing was changed."
+
+  local url="" user=""
+  migration_3_0_0_secrets::extract_xml_attr "${context_xml}" "url" url \
+    || migration_3_0_0_secrets::fatal "The 2.x database settings cannot be read: '${context_xml}' names no database URL. Nothing was changed."
+  migration_3_0_0_secrets::extract_xml_attr "${context_xml}" "username" user || true
+
+  local coordinates host port schema posture
+  coordinates="$(database::parse_url "${url}")" \
+    || migration_3_0_0_secrets::fatal "The 2.x database settings cannot be read: the database URL in '${context_xml}' names no schema. Nothing was changed."
+  { read -r host; read -r port; read -r schema; } <<<"${coordinates}"
+  posture="$(migration_3_0_0_adapter::origin_tls_posture "${url}")"
+
+  migration_3_0_0_adapter::refuse_differing_database_value "host" HARMONY_DB_HOST "${host}"
+  migration_3_0_0_adapter::refuse_differing_database_value "port" HARMONY_DB_PORT "${port:-${DATABASE_DEFAULT_PORT}}"
+  migration_3_0_0_adapter::refuse_differing_database_value "schema" HARMONY_DB_SCHEMA "${schema}"
+  migration_3_0_0_adapter::refuse_differing_database_value "user" HARMONY_DB_USER "${user}"
+  migration_3_0_0_adapter::refuse_differing_database_value "TLS posture" HARMONY_DB_TLS_MODE "${posture}"
+}
+
+migration_3_0_0_adapter::refuse_before_connecting() {
+  local origin="${1%/}"
+
+  migration_3_0_0_secrets::refuse_unit_launcher_settings "${MIGRATION_3_0_0_ADAPTER_UNIT_DEFAULTS}" \
+    JAVA_OPTS CATALINA_OPTS CATALINA_TMPDIR
+  migration_3_0_0_secrets::refuse_foreign_setenv_lines "${origin}/opt/harmony-smp/bin/setenv.sh" \
+    MIGRATION_3_0_0_ADAPTER_INSTALLER_SETENV_LINES
+  migration_3_0_0_adapter::refuse_differing_database "${origin}${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}/tomcat-conf/context.xml"
+}
+
+migration_3_0_0_adapter::prepare_directories() {
+  :
+}
+
+# shellcheck disable=SC2034 # the locals below are output parameters, the migration helpers fill them in through namerefs
+migration_3_0_0_adapter::migrate_secrets() {
+  local origin="${1%/}"
+  local origin_config="${origin}${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+  local server_xml="${origin_config}/tomcat-conf/server.xml"
+
+  local tls_keystore_password="" tls_truststore_password=""
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "keystorePass"   tls_keystore_password || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "truststorePass" tls_truststore_password || true
+
+  local tls_keystore_file="" tls_truststore_file=""
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "keystoreFile"   tls_keystore_file || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "truststoreFile" tls_truststore_file || true
+
+  migration_3_0_0_secrets::import_password_file "${HARMONY_TLS_KEYSTORE_PATH}.password" \
+    "${tls_keystore_password}" "TLS keystore"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_TLS_TRUSTSTORE_PATH}.password" \
+    "${tls_truststore_password}" "TLS truststore"
+
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${tls_keystore_file}" \
+    "${HARMONY_TLS_KEYSTORE_PATH}" "TLS keystore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${tls_truststore_file}" \
+    "${HARMONY_TLS_TRUSTSTORE_PATH}" "TLS truststore"
+
+  migration_3_0_0_secrets::verify_imported
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_TLS_KEYSTORE_PATH:-}" \
+    "${HARMONY_TLS_KEYSTORE_TYPE:-}" "${tls_keystore_password}" "TLS keystore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_TLS_TRUSTSTORE_PATH:-}" \
+    "${HARMONY_TLS_TRUSTSTORE_TYPE:-}" "${tls_truststore_password}" "TLS truststore"
+
+  if migration_3_0_0_adapter::security_rows_present; then
+    migration_3_0_0_adapter::place_identity_store "${origin_config}" "smp.keystore.filename" "identity keystore"
+    migration_3_0_0_adapter::place_identity_store "${origin_config}" "smp.truststore.filename" "identity truststore"
+    migration_3_0_0_secrets::relocate_key_file "${MIGRATION_3_0_0_ADAPTER_LIVE_TREE}/encryptionPrivateKey.private" \
+      "${HARMONY_SECURITY_DIR}/${HARMONY_ENCRYPTION_KEY_FILENAME:-encryptionPrivateKey.private}" \
+      "configuration encryption key"
+    migration_3_0_0_secrets::delete_decrypted_rows
+  else
+    common::log INFO "secret migration: the application never completed a first start on this install (no security configuration rows). The install-generated stores were never used and are retired, the first start will generate fresh material."
+    migration_3_0_0_adapter::retire_unused_stores "${MIGRATION_3_0_0_ADAPTER_LIVE_TREE}"
+  fi
+}
+
+# The application's first start writes the security configuration rows.
+migration_3_0_0_adapter::security_rows_present() {
+  migration_3_0_0_secrets::require_db
+
+  local count
+  migration_3_0_0_secrets::sql_query "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${HARMONY_DB_SCHEMA}' AND table_name='SMP_CONFIGURATION';" count
+  [[ "${count}" == "1" ]] || return 1
+  migration_3_0_0_secrets::sql_query "SELECT COUNT(*) FROM SMP_CONFIGURATION WHERE PROPERTY_NAME IN ('smp.keystore.password','smp.truststore.password');" count
+  [[ "${count}" != "0" ]]
+}
+
+# The application names its identity stores by file name in stored rows.
+migration_3_0_0_adapter::place_identity_store() {
+  local origin_config="$1" filename_property="$2" label="$3"
+  local filename=""
+
+  migration_3_0_0_secrets::sql_query "SELECT PROPERTY_VALUE FROM SMP_CONFIGURATION WHERE PROPERTY_NAME='${filename_property}';" filename
+  [[ -n "${filename}" ]] || return 0
+  filename="$(basename "${filename}")"
+  migration_3_0_0_secrets::place_file "${origin_config}/${filename}" "${HARMONY_SECURITY_DIR}/${filename}" 0640 "${label}"
+}
+
+# An orphaned encryption key file can be left by an interrupted first start.
+migration_3_0_0_adapter::retire_unused_stores() {
+  local legacy_config="$1"
+  local init_properties="${legacy_config}/smp.init.properties"
+
+  local -a candidates=()
+  local filename="" key
+  for key in smp.keystore.filename smp.truststore.filename; do
+    filename=""
+    migration_3_0_0_secrets::extract_property "${init_properties}" "${key}" filename || true
+    [[ -z "${filename}" ]] || candidates+=("${legacy_config}/$(basename "${filename}")")
+  done
+  candidates+=("${legacy_config}/encryptionPrivateKey.private")
+
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ ! -f "${candidate}" ]]; then
+      continue
+    fi
+    if [[ "${MIGRATION_3_0_0_SECRETS_DRY_RUN:-false}" == "true" ]]; then
+      common::log INFO "secret migration: would retire the never-used '${candidate}'"
+    else
+      rm -f "${candidate}" || common::die "Cannot remove the never-used '${candidate}'."
+      common::log INFO "secret migration: retired the never-used '${candidate}'"
+    fi
+  done
+}
+
+migration_3_0_0_adapter::notices() {
+  :
+}
+
+migration_3_0_0_adapter::complete() {
+  :
+}
