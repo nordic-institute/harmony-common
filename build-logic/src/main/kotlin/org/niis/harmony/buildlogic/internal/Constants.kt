@@ -69,6 +69,7 @@ internal object Constants {
 
   object ProcessExecution {
     const val DEFAULT_TIMEOUT_SECONDS: Long = 120L
+    const val IMAGE_PULL_TIMEOUT_SECONDS: Long = 900L
     const val MAX_CAPTURED_OUTPUT_CHARS: Int = 1_000
   }
 }

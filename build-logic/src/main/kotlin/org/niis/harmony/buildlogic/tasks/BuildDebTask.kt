@@ -363,17 +363,9 @@ abstract class BuildDebTask @Inject constructor(
 
     when (policy) {
       PullPolicy.ALWAYS -> {
-        val result = ProcessRunner.execute(listOf(dockerExecutable.get(), "pull", builderImageRef))
-        if (!result.isSuccess) {
-          throw GradleException(
-            "Failed to pull builder image '$builderImageRef' (pullPolicy=always). " +
-            "Exit code=${result.exitCode}, stderr=${result.stderr}"
-          )
-        }
-        logger.lifecycle(
-          "Pulled builder image '{}'. Pull output: {}",
+        executeDockerPull(
           builderImageRef,
-          result.stdout.lineSequence().lastOrNull()
+          "Failed to pull builder image '$builderImageRef' (pullPolicy=always)."
         )
       }
 
@@ -387,17 +379,9 @@ abstract class BuildDebTask @Inject constructor(
           return
         }
 
-        val pullResult = ProcessRunner.execute(listOf(dockerExecutable.get(), "pull", builderImageRef))
-        if (!pullResult.isSuccess) {
-          throw GradleException(
-            "Builder image '$builderImageRef' not found locally and pull failed (pullPolicy=${PullPolicy.IF_NOT_PRESENT.rawValue}). " +
-            "Exit code=${pullResult.exitCode}, stderr=${pullResult.stderr}"
-          )
-        }
-        logger.lifecycle(
-          "Pulled builder image '{}'. Pull output: {}",
+        executeDockerPull(
           builderImageRef,
-          pullResult.stdout.lineSequence().lastOrNull()
+          "Builder image '$builderImageRef' not found locally and pull failed (pullPolicy=${PullPolicy.IF_NOT_PRESENT.rawValue})."
         )
       }
 
@@ -415,6 +399,26 @@ abstract class BuildDebTask @Inject constructor(
         logger.lifecycle("Using local builder image '{}' (pullPolicy=never)", builderImageRef)
       }
     }
+  }
+
+  private fun executeDockerPull(builderImageRef: String, failureSummary: String) {
+    val result = ProcessRunner.execute(
+      command = listOf(dockerExecutable.get(), "pull", builderImageRef),
+      timeoutSeconds = Constants.ProcessExecution.IMAGE_PULL_TIMEOUT_SECONDS
+    )
+
+    if (!result.isSuccess) {
+      throw GradleException(
+        "$failureSummary Exit code=${result.exitCode}, stderr=${result.stderr}\n" +
+        "Pull output:\n${result.stdout}"
+      )
+    }
+
+    logger.lifecycle(
+      "Pulled builder image '{}'. Pull output: {}",
+      builderImageRef,
+      result.stdout.lineSequence().lastOrNull()
+    )
   }
 
   private fun findChangesFile(buildRootDir: File): File {
