@@ -414,11 +414,12 @@ abstract class BuildDebTask @Inject constructor(
       )
     }
 
-    logger.lifecycle(
-      "Pulled builder image '{}'. Pull output: {}",
-      builderImageRef,
-      result.stdout.lineSequence().lastOrNull()
-    )
+    val verdict = result.stdout.lineSequence()
+      .filter { it.startsWith("Digest: ") || it.startsWith("Status: ") }
+      .joinToString(", ")
+      .ifEmpty { "no digest or status line in the captured output" }
+
+    logger.lifecycle("Pulled builder image '{}'. {}", builderImageRef, verdict)
   }
 
   private fun findChangesFile(buildRootDir: File): File {
