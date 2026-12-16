@@ -79,9 +79,7 @@ internal fun Project.registerCompileWorkflow(
 
     this.markerFile.set(BuildOutputPaths.compileMarker(project, component.name, component.version))
 
-    component.compile.artifacts.get().values.forEach { artifactProvider ->
-      this.artifacts.from(artifactProvider)
-    }
+    this.artifacts.from(component.compile.artifacts.map { it.values })
 
     this.cacheRestoreOnly.set(cacheRestoreOnly)
   }

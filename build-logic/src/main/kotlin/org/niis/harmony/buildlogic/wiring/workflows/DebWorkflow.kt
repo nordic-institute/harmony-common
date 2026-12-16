@@ -32,6 +32,7 @@ internal fun Project.registerDebWorkflows(
       this.version.set(component.version)
       this.distro.set(distro)
       this.packageName.set(component.deb.packageName)
+      this.debRevision.set(component.deb.revision)
       this.stagingDeb.set(assembleDebTasksByDistro.getValue(distro).flatMap { it.stagingDir })
       this.stagingFingerprint.set(assembleDebTasksByDistro.getValue(distro).flatMap { it.stagingFingerprint })
 

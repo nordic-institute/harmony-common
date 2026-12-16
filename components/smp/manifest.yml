@@ -126,7 +126,7 @@ inputs:
     when: { scopes: [docker] }
 
   # Changelog
-  - from: project:CHANGELOG.md
+  - from: component:CHANGELOG.md
     do: copy
     into: /usr/share/doc/harmony-smp/CHANGELOG.md
     when: { scopes: [deb, docker] }

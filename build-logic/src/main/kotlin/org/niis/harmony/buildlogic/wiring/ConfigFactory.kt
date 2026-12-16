@@ -7,6 +7,7 @@ import org.gradle.api.provider.Provider
 import org.niis.harmony.buildlogic.internal.Constants
 import org.niis.harmony.buildlogic.internal.Mappers
 import org.niis.harmony.buildlogic.internal.utils.OciDigest
+import org.niis.harmony.buildlogic.internal.utils.RootPom
 import org.niis.harmony.buildlogic.internal.utils.parseCsvList
 import org.niis.harmony.buildlogic.internal.utils.sanitize
 import org.niis.harmony.buildlogic.models.BuildConfig
@@ -20,12 +21,16 @@ import org.niis.harmony.buildlogic.models.DockerTargetConfig
 import org.niis.harmony.buildlogic.models.PullPolicy
 import org.niis.harmony.buildlogic.models.StagingConfig
 import org.niis.harmony.buildlogic.models.VendorConfig
+import org.niis.harmony.buildlogic.models.VendorPin
+import org.niis.harmony.buildlogic.models.VendorSource
 import org.niis.harmony.buildlogic.providers.SourceDateEpochValueSource
 import org.niis.harmony.buildlogic.providers.VcsRevisionValueSource
 import tools.jackson.module.kotlin.readValue
 import java.io.File
 
 object ConfigFactory {
+
+  private val SHA256_HEX = Regex("[0-9a-f]{64}")
 
   fun createBuildConfig(project: Project): BuildConfig {
     val resolver = PropertyResolver(project, component = null)
@@ -54,19 +59,27 @@ object ConfigFactory {
   ): ComponentConfig {
     val resolver = PropertyResolver(project, component)
 
-    val version: Provider<String> = resolver.string("version")
+    val repoDir: Provider<Directory> = resolver.string("compile.repo")
+      .map { path -> project.layout.projectDirectory.dir(path) }
       .orElse(project.provider {
         throw GradleException(
-          "Version is missing for component '$component'. Define 'harmony.$component.version'."
+          "Mandatory property 'harmony.$component.compile.repo' is not defined in gradle.properties."
         )
       })
 
-    val compileConfig = createCompileConfig(project, component, version, resolver)
+    val rootPomFile = repoDir.map { it.file("pom.xml") }
+    val rootPomPath: Provider<String> = rootPomFile.map { it.asFile.absolutePath }
+    val rootPomText: Provider<String> = project.providers.fileContents(rootPomFile).asText.orElse("")
+
+    val version: Provider<String> =
+      rootPomText.zip(rootPomPath) { text, path -> RootPom.version(text, path) }
+
+    val compileConfig = createCompileConfig(project, component, repoDir, version, resolver)
     val stagingConfig = createStagingConfig(project, component)
     val buildInfoConfig = createBuildInfoConfig(project, compileConfig.repoDir, resolver, tools)
     val debConfig = createDebConfig(project, resolver, component)
     val dockerConfig = createDockerTargetConfig(resolver, component, version)
-    val vendorConfig = createVendorConfig(project, component)
+    val vendorConfig = createVendorConfig(project, component, rootPomText, rootPomPath)
 
     return ComponentConfig(
       name = component,
@@ -83,17 +96,10 @@ object ConfigFactory {
   private fun createCompileConfig(
     project: Project,
     component: String,
+    repoDir: Provider<Directory>,
     version: Provider<String>,
     resolver: PropertyResolver
   ): CompileConfig {
-    val repoDir: Provider<Directory> = resolver.string("compile.repo")
-      .map { path -> project.layout.projectDirectory.dir(path) }
-      .orElse(project.provider {
-        throw GradleException(
-          "Mandatory property 'harmony.$component.compile.repo' is not defined in gradle.properties."
-        )
-      })
-
     val artifactPrefix = "harmony.$component.compile.artifact."
     val artifactProperties = project.providers.gradlePropertiesPrefixedBy(artifactPrefix)
 
@@ -102,7 +108,7 @@ object ConfigFactory {
         propsMap
           .mapKeys { (key, _) -> key.removePrefix(artifactPrefix) }
           .mapValues { (_, pathTemplate) ->
-            val expandedPath = pathTemplate.replace("\${harmony.$component.version}", ver)
+            val expandedPath = pathTemplate.replace("\${version}", ver)
             repoDir.map { dir -> dir.file(expandedPath) }
           }
       }
@@ -147,6 +153,8 @@ object ConfigFactory {
       keyId = resolver.string("deb.keyId"),
       packageName = resolver.string("deb.packageName")
         .orElse(debPackageName(component)),
+      revision = resolver.int("deb.revision")
+        .orElse(Constants.BuildDefaults.DEFAULT_DEB_REVISION),
       gpgHome = resolver.string("deb.gpgHome")
         .orElse(project.provider { defaultGpgHome() })
     )
@@ -242,22 +250,53 @@ object ConfigFactory {
 
   private fun createVendorConfig(
     project: Project,
-    component: String
+    component: String,
+    rootPomText: Provider<String>,
+    rootPomPath: Provider<String>
   ): VendorConfig {
     val resolver = PropertyResolver(project, component)
 
     return VendorConfig(
-      resolveVersion = { dependency ->
-        resolver.vendorMetadata(dependency, "version")
-          .orElse(project.provider {
-            throw GradleException(
-              "Missing version for vendor dependency '$dependency' (required by component '$component')."
-            )
-          })
+      resolveSource = { dependency ->
+        val pomPropertyPrefix = resolver.vendorMetadataOrNull(dependency, "pomPropertyPrefix")
+        val version = resolver.vendorMetadataOrNull(dependency, "version")
+        when {
+          pomPropertyPrefix != null && version != null -> throw GradleException(
+            "Vendor dependency '$dependency' (required by component '$component') has both " +
+              "'pomPropertyPrefix' and 'version'. A vendor version has one source."
+          )
+          pomPropertyPrefix != null -> pomVendorSource(pomPropertyPrefix, rootPomText, rootPomPath)
+          version != null -> VendorSource.Property(version)
+          else -> throw GradleException(
+            "Missing version for vendor dependency '$dependency' (required by component '$component')."
+          )
+        }
       },
       resolveNotation = { dependency, version, classifier ->
         resolveVendorNotation(resolver, dependency, version, classifier)
       }
+    )
+  }
+
+  private fun pomVendorSource(
+    pomPropertyPrefix: String,
+    rootPomText: Provider<String>,
+    rootPomPath: Provider<String>
+  ): VendorSource.Pom {
+    val sha256Property = "$pomPropertyPrefix.sha256"
+    return VendorSource.Pom(
+      pin = rootPomText.zip(rootPomPath) { text, path ->
+        val version = RootPom.property(text, path, "$pomPropertyPrefix.version")
+        val sha256 = RootPom.property(text, path, sha256Property)
+        if (!SHA256_HEX.matches(sha256)) {
+          throw GradleException(
+            "$path states the property '$sha256Property' as '$sha256', which is not a SHA-256 of " +
+              "64 lowercase hexadecimal digits."
+          )
+        }
+        VendorPin(version, sha256)
+      },
+      sha256Origin = rootPomPath.map { path -> "the property '$sha256Property' of $path" }
     )
   }
 

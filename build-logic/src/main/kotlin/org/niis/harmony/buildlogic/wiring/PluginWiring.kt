@@ -7,6 +7,7 @@ import org.gradle.api.provider.Provider
 import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.BuildConfig
 import org.niis.harmony.buildlogic.models.ComponentConfig
+import org.niis.harmony.buildlogic.models.VendorSource
 import org.niis.harmony.buildlogic.providers.BaseImageDigestsValueSource
 import org.niis.harmony.buildlogic.wiring.workflows.registerCleanWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerCompileWorkflow
@@ -23,7 +24,12 @@ object PluginWiring {
     val build: BuildConfig,
     val components: Map<String, ComponentConfig>,
     val tools: ToolProviders,
-    val vendorResolver: (component: String, dependency: String, classifier: String?) -> Provider<RegularFile>
+    val vendorResolver: (component: String, dependency: String, classifier: String?) -> VendorFile
+  )
+
+  internal data class VendorFile(
+    val file: Provider<RegularFile>,
+    val source: VendorSource
   )
 
   data class ToolProviders(
@@ -53,9 +59,11 @@ object PluginWiring {
     val components = buildConfig.components.get()
       .associateWith { name -> ConfigFactory.createComponentConfig(root, name, tools) }
 
+    val vendorFiles = mutableMapOf<Triple<String, String, String?>, VendorFile>()
     val vendorResolver = { componentName: String, dependency: String, classifier: String? ->
-      val componentConfig = components.getValue(componentName)
-      resolveVendorFile(root, componentConfig, dependency, classifier)
+      vendorFiles.getOrPut(Triple(componentName, dependency, classifier)) {
+        resolveVendorFile(root, components.getValue(componentName), dependency, classifier)
+      }
     }
 
     return BuildContext(root, buildConfig, components, tools, vendorResolver)
@@ -119,20 +127,34 @@ object PluginWiring {
     componentConfig: ComponentConfig,
     dependency: String,
     classifier: String?
-  ): Provider<RegularFile> {
-    return componentConfig.vendor.resolveVersion(dependency).flatMap { version ->
-      val notation = componentConfig.vendor.resolveNotation(dependency, version, classifier)
-
-      val dep = project.dependencies.create(notation)
-      val config = project.configurations.detachedConfiguration(dep).apply {
-        isTransitive = false
-        attributes.attribute(
-          Usage.USAGE_ATTRIBUTE,
-          project.objects.named(Usage::class.java, Usage.JAVA_RUNTIME)
-        )
-      }
-      project.layout.file(project.provider { config.singleFile })
+  ): VendorFile {
+    val source = componentConfig.vendor.resolveSource(dependency)
+    val version: Provider<String> = when (source) {
+      is VendorSource.Pom -> source.pin.map { it.version }
+      is VendorSource.Property -> project.provider { source.version }
     }
+
+    val config = project.configurations.detachedConfiguration().apply {
+      isTransitive = false
+      attributes.attribute(
+        Usage.USAGE_ATTRIBUTE,
+        project.objects.named(Usage::class.java, Usage.JAVA_RUNTIME)
+      )
+      dependencies.addLater(
+        version.map {
+          project.dependencies.create(componentConfig.vendor.resolveNotation(dependency, it, classifier))
+        }
+      )
+
+      if (source is VendorSource.Pom) {
+        resolutionStrategy.disableDependencyVerification()
+      }
+    }
+
+    return VendorFile(
+      file = project.layout.file(project.provider { config.singleFile }),
+      source = source
+    )
   }
 
   private fun configureVendorRepositories(root: Project) {

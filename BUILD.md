@@ -119,7 +119,7 @@ Properties can be set in three ways:
 
 1. **In `gradle.properties`** (project-level):
    ```properties
-   harmony.ap.version=1.0.0
+   harmony.ap.deb.distros=noble
    harmony.compile.skipTests=true
    ```
 
@@ -130,16 +130,16 @@ Properties can be set in three ways:
 
 3. **On command line** (one-time override):
    ```bash
-   ./gradlew buildDebAp -Pharmony.ap.version=1.1.1-SNAPSHOT
+   ./gradlew buildDebAp -Pharmony.ap.deb.distros=noble
    ```
 
 ### Essential Properties
 
 #### Component Versions
-```properties
-harmony.ap.version=X.Y.Z          # Access Point version
-harmony.smp.version=X.Y.Z        # SMP version
-```
+
+The version of a component is the `<version>` of the root `pom.xml` in its repository. The build reads it from that file and no build property sets it. It names the compiled artifacts and the build outputs, gives the Debian package its version and is the default Docker tag.
+
+The value must be a literal. The build does not interpolate a pom, so a version written as a `${...}` placeholder is refused with the file named.
 
 #### Maven Compilation
 ```properties
@@ -184,27 +184,30 @@ harmony.ap.docker.outputMode=load
 ```
 
 #### Vendor Dependencies
-The build downloads third-party dependencies like Tomcat, Liquibase, and JDBC drivers based on version properties:
+The build downloads third-party dependencies like Tomcat, Liquibase, and JDBC drivers.
+
+The versions of Tomcat, Liquibase and the two JDBC drivers come from each component's root `pom.xml`, so the packaging ships the version the component compiles and tests against. `gradle.properties` names one pom property prefix per dependency:
+
 ```properties
-harmony.vendor.tomcat.version=...
-harmony.vendor.liquibase.version=...
-harmony.vendor.mysqlj.version=...
-harmony.vendor.mariadbj.version=...
+harmony.ap.vendor.tomcat.pomPropertyPrefix=tomcat-embed
+harmony.smp.vendor.tomcat.pomPropertyPrefix=spring-boot.tomcat
+```
+
+The build reads `<prefix>.version` and `<prefix>.sha256` from that pom. Both are required literals, the `sha256` in 64 lowercase hexadecimal digits, and they change together:
+```xml
+<tomcat-embed.version>X.Y.Z</tomcat-embed.version>
+<tomcat-embed.sha256>SHA-256 of apache-tomcat-X.Y.Z.tar.gz</tomcat-embed.sha256>
+```
+
+[Vendor downloads verified by the staging task](#vendor-downloads-verified-by-the-staging-task) describes how the sum is checked and where to take it from.
+
+s6-overlay is the one vendor dependency whose version is a build property, because no component compiles against it:
+
+```properties
 harmony.vendor.s6overlay.version=...
 ```
 
 Additional metadata properties exist for each vendor (group coordinates, classifiers, extensions) - see `gradle.properties` for the complete configuration.
-
-**Tomcat update review.** The service JVM starts without Tomcat's own launcher scripts, so the package carries what `catalina.sh` and `setclasspath.sh` would have added. When `harmony.vendor.tomcat.version` changes, compare the flags, the `--add-opens` list, the system properties and the classpath that the new version's `bin/catalina.sh` and `bin/setclasspath.sh` append before `exec` with:
-
-- `components/shared/overlays/common/usr/lib/component/lib/harmony-jvm`
-- `components/<component>/overlays/common/usr/share/harmony-<component>/jvm.options`
-- `components/shared/overlays/deb/usr/lib/component/bin/harmony-service-launch`
-- `components/<component>/overlays/docker/etc/s6-overlay/s6-rc.d/svc-harmony<component>/run`
-
-The last two own the platform arguments: the classpath, the JULI file and manager, `catalina.base`, `catalina.home` and the temporary directory. Port what changed, then regenerate the verification metadata as the note below says.
-
-**Note**: When changing vendor versions, regenerate `gradle/verification-metadata.xml` following the procedure in [Dependency Verification](#dependency-verification). Do **not** copy ad-hoc commands from other documents or memory: an incomplete regeneration produces a metadata file that passes locally but fails on a cold cache (CI, fresh checkouts, or after `--refresh-dependencies`).
 
 ### Complete Property Reference
 
@@ -220,11 +223,9 @@ Properties are organized by category. **Global or per-component** means you can 
 | `harmony.exec.bash`         | Bash that runs `testShell`                | `bash`                                                                 |
 | `harmony.exec.timeoutSec`   | External command timeout (seconds)        | `120`                                                                  |
 
-#### Component Version (Required, Per-Component)
+#### Component Version (Read from the Component's pom)
 
-| Property                      | Description                                                      |
-|-------------------------------|------------------------------------------------------------------|
-| `harmony.<component>.version` | **Mandatory**. Version string used for artifacts and Docker tags |
+The component version is not a build property, see [Component Versions](#component-versions). In an artifact path of `harmony.<component>.compile.artifact.*` the token `${version}` stands for it.
 
 #### Maven Compilation (Global or Per-Component)
 
@@ -249,9 +250,14 @@ Properties are organized by category. **Global or per-component** means you can 
 | `harmony.deb.keyId`              | GPG key ID for signing (**required if `sign=true`**)                | (none)                                                                 |
 | `harmony.deb.gpgHome`            | Path to GnuPG home directory                                        | `$GNUPGHOME` or `~/.gnupg`                                             |
 | `harmony.deb.packageName`        | Debian package name                                                 | `harmony-<component>`                                                  |
+| `harmony.deb.revision`           | Debian revision of the package version, an integer                  | `0`                                                                    |
 | `harmony.deb.builder.image`      | Docker image for building .deb packages                             | `artifactory.niis.org/harmony-release-docker/niis/harmony-deb-builder` |
 | `harmony.deb.builder.tag`        | Tag of the deb builder image                                        | `1.0.0`                                                                |
 | `harmony.deb.builder.pullPolicy` | When to pull the builder image: `always`, `if-not-present`, `never` | `if-not-present`                                                       |
+
+The Debian package version is computed by the build: the component version without a `-SNAPSHOT` suffix, a hyphen and the revision, so a component at `3.0.0-SNAPSHOT` or `3.0.0` with the default revision gives `3.0.0-0`. Set `harmony.<component>.deb.revision` to publish a new package of the same component version.
+
+The build also writes `debian/changelog`. It holds one entry, for the version being built, with the source name and the maintainer of `debian/control` and the build's `SOURCE_DATE_EPOCH` as its date, written in UTC. The entry names the changelog the package installs, `/usr/share/doc/<package>/CHANGELOG.md.gz`, with the `Package` name of `debian/control`, which is the `CHANGELOG.md` at the root of the component's repository.
 
 #### Docker Images (Global or Per-Component)
 
@@ -291,19 +297,22 @@ The `pullPolicy` property controls when Docker images are pulled:
 
 These properties configure external dependencies like Tomcat, Liquibase, and JDBC drivers.
 
-| Property Pattern                                | Description                                                | Default        |
-|-------------------------------------------------|------------------------------------------------------------|----------------|
-| `harmony.vendor.<name>.version`                 | **Required**. Dependency version                           | (none)         |
-| `harmony.vendor.<name>.group`                   | Maven group coordinate                                     | `<name>`       |
-| `harmony.vendor.<name>.name`                    | Maven artifact name                                        | `<name>`       |
-| `harmony.vendor.<name>.extension`               | File extension                                             | (none)         |
-| `harmony.vendor.<name>.classifier.<classifier>` | Classifier mapping (e.g., for platform-specific artifacts) | `<classifier>` |
+Every vendor dependency states its version through exactly one of the first two properties.
 
-**Example vendor configurations** (see `gradle.properties` for complete list):
-- `harmony.vendor.tomcat.version`
-- `harmony.vendor.liquibase.version`
-- `harmony.vendor.mysqlj.version` (MySQL JDBC)
-- `harmony.vendor.mariadbj.version` (MariaDB JDBC)
+| Property Pattern                                | Description                                                                                         | Default        |
+|-------------------------------------------------|-----------------------------------------------------------------------------------------------------|----------------|
+| `harmony.vendor.<name>.pomPropertyPrefix`       | Prefix of the properties `<prefix>.version` and `<prefix>.sha256` in the component's root `pom.xml` | (none)         |
+| `harmony.vendor.<name>.version`                 | Dependency version, for a dependency no pom states                                                  | (none)         |
+| `harmony.vendor.<name>.group`                   | Maven group coordinate                                                                              | `<name>`       |
+| `harmony.vendor.<name>.name`                    | Maven artifact name                                                                                 | `<name>`       |
+| `harmony.vendor.<name>.extension`               | File extension                                                                                      | (none)         |
+| `harmony.vendor.<name>.classifier.<classifier>` | Classifier mapping (e.g., for platform-specific artifacts)                                          | `<classifier>` |
+
+**Vendor configurations** (see `gradle.properties` for the complete list):
+- `harmony.<component>.vendor.tomcat.pomPropertyPrefix`
+- `harmony.<component>.vendor.liquibase.pomPropertyPrefix`
+- `harmony.<component>.vendor.mysqlj.pomPropertyPrefix` (MySQL JDBC)
+- `harmony.<component>.vendor.mariadbj.pomPropertyPrefix` (MariaDB JDBC)
 - `harmony.vendor.s6overlay.version`
 
 ## Common Scenarios
@@ -339,14 +348,6 @@ Full compile, staging and Docker rerun:
 `harmony.docker.cache=false` forces only the Docker task to execute without Gradle up-to-date, Gradle build-cache or BuildKit layer reuse. Add `--rerun-tasks --no-build-cache` only when the compile and staging chain must also run clean. Normal local and CI builds keep `harmony.docker.cache=true`.
 
 A persistent buildx builder keeps its own copy of the build context, which neither mode clears. Before a local image build whose content matters and that follows no new commit, run `docker buildx prune --all --force`, and confirm what the image carries by comparing a file inside it with the staged file by checksum.
-
-### Build with custom version
-
-```bash
-./gradlew buildDockerAp -Pharmony.ap.version=1.0.0-dev
-```
-
-The resulting image will be tagged as `niis/harmony-ap:1.0.0-dev`.
 
 ### Build with custom Docker tags
 
@@ -560,6 +561,14 @@ Note: The special `scratch` image (empty base) has no digest and is recorded as 
 
 The build uses Gradle's dependency verification with `gradle/verification-metadata.xml`, which records the SHA-256 of every binary artifact (jar, tarball, zip) the resolver touches. Gradle refuses to use any artifact whose hash is not registered, protecting the build from tampered artifacts in dependency repositories.
 
+#### Vendor downloads verified by the staging task
+
+Tomcat, Liquibase and the two JDBC drivers have no entry in `gradle/verification-metadata.xml`. The staging task checks each download against the `<prefix>.sha256` of the component's pom before it copies or unpacks the file, and fails naming the pom property and both sums when they differ. Gradle's verification is disabled for those four resolutions alone.
+
+Take the `sha256` from a download checked against the checksum or the signature the vendor publishes, never from the file a build fetched.
+
+While it calculates the task graph Gradle prints `Dependency verification has been disabled.` for those inputs. The lines are expected.
+
 #### What is not verified, and why
 
 `<verify-metadata>` is `false`: POM files, Ivy descriptors and Gradle module metadata are not checked. They carry no executable code, and a tampered one can only point at another artifact, which is itself verified. IntelliJ resolves the POM and module files of the Groovy sources outside any Gradle task (JetBrains IDEA-258328), so no regeneration can record them and verifying them breaks every IDE sync. Sources and javadoc jars are trusted by `<trusted-artifacts>` for the same reasons. Gradle's own build ships the same setting.
@@ -568,7 +577,7 @@ The build uses Gradle's dependency verification with `gradle/verification-metada
 
 Regenerate the metadata file whenever any of the following changes:
 
-- Vendor dependency versions in `gradle.properties` (`harmony.vendor.*.version`)
+- The s6-overlay version in `gradle.properties` (`harmony.vendor.s6overlay.version`)
 - The Gradle wrapper version
 - Plugins declared in `settings.gradle.kts` or any `build.gradle.kts`
 - Dependencies in `build-logic/build.gradle.kts` or `build-logic/gradle/libs.versions.toml`
@@ -639,7 +648,6 @@ To leverage remote build cache in CI for faster rebuilds:
   buildDebAp buildDockerAp \
   -Pharmony.ap.docker.outputMode=oci-tar \
   -Pharmony.build.number=${BUILD_NUMBER} \
-  -Pharmony.ap.version=1.0.0 \
   -Pharmony.cache.url=https://artifactory.example.com/cache-repo/ \
   -Pharmony.cache.component=ap \
   -Pharmony.cache.version=1.0.0 \
@@ -704,25 +712,24 @@ Or upgrade to a Docker version that includes Buildx (Docker 19.03+).
 
 ### Vendor download failures
 
-**Error**: `Could not resolve harmony.vendor.<name>` or `Dependency verification failed`
+**Error**: `Could not resolve harmony.vendor.<name>`, `Dependency verification failed` or `Vendor input '<name>' does not match the checksum`
 
 **Causes**:
 1. Missing or incorrect vendor version configuration
-2. Checksum mismatch in `gradle/verification-metadata.xml`
+2. Checksum mismatch in `gradle/verification-metadata.xml`, or against the `sha256` property of a component's pom
 3. Network connectivity issues
 
 **Solutions**:
 
-1. Verify vendor properties in `gradle.properties`:
-   ```properties
-   harmony.vendor.<name>.version=X.Y.Z
-   ```
+1. Verify where the vendor takes its version: a pom property prefix or, for s6-overlay, `harmony.vendor.s6overlay.version`, as [Vendor Dependencies](#vendor-dependencies) describes.
 
-2. If you changed vendor versions, plugins, or any dependency declaration, regenerate the verification metadata using the procedure in [Dependency Verification](#dependency-verification). The procedure exists precisely because shorter recipes leave gaps that surface later on a cold cache.
+2. If the staging task reports that a vendor input does not match its checksum, the message names the pom property to correct.
 
-3. Check network access to dependency repositories (Maven Central, GitHub releases, Apache archives).
+3. If you changed the s6-overlay version, plugins, or any dependency declaration, regenerate the verification metadata using the procedure in [Dependency Verification](#dependency-verification). The procedure exists precisely because shorter recipes leave gaps that surface later on a cold cache.
 
-4. If verification keeps failing on a single artifact whose provenance you have audited, follow the recovery steps in [Recovering from a verification failure](#recovering-from-a-verification-failure). Disabling verification entirely (`--no-dependency-verification`) defeats the protection and must not be used for production builds.
+4. Check network access to dependency repositories (Maven Central, GitHub releases, Apache archives).
+
+5. If verification keeps failing on a single artifact whose provenance you have audited, follow the recovery steps in [Recovering from a verification failure](#recovering-from-a-verification-failure). Disabling verification entirely (`--no-dependency-verification`) defeats the protection and must not be used for production builds.
 
 ### Permission denied on build directories
 

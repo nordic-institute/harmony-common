@@ -7,6 +7,7 @@ sealed interface ManifestReference {
     fun fromString(manifestString: String): ManifestReference {
       val artifactPrefix = "artifact:"
       val projectPrefix = "project:"
+      val componentPrefix = "component:"
       val vendorPrefix = "vendor:"
 
       return when {
@@ -17,6 +18,10 @@ sealed interface ManifestReference {
         manifestString.startsWith(projectPrefix) -> ProjectReference(
           originalString = manifestString,
           path = manifestString.removePrefix(projectPrefix).trim()
+        )
+        manifestString.startsWith(componentPrefix) -> ComponentReference(
+          originalString = manifestString,
+          path = manifestString.removePrefix(componentPrefix).trim()
         )
         manifestString.startsWith(vendorPrefix) -> {
           val payload = manifestString.removePrefix(vendorPrefix)
@@ -44,6 +49,12 @@ data class ArtifactReference internal constructor(
 
 @ConsistentCopyVisibility
 data class ProjectReference internal constructor(
+  override val originalString: String,
+  val path: String
+) : ManifestReference
+
+@ConsistentCopyVisibility
+data class ComponentReference internal constructor(
   override val originalString: String,
   val path: String
 ) : ManifestReference

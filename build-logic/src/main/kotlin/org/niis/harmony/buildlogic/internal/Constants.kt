@@ -1,5 +1,7 @@
 package org.niis.harmony.buildlogic.internal
 
+import java.time.ZoneOffset
+
 internal object Constants {
 
   object BuildDefaults {
@@ -19,6 +21,7 @@ internal object Constants {
     // Debian packages
     val DEFAULT_DEB_DISTROS: List<String> = listOf("jammy", "noble", "resolute")
     const val DEFAULT_DEB_SIGN_ENABLED: Boolean = false
+    const val DEFAULT_DEB_REVISION: Int = 0
     const val DEFAULT_DEB_BUILDER_IMAGE: String =
       "artifactory.niis.org/harmony-release-docker/niis/harmony-deb-builder"
     const val DEFAULT_DEB_BUILDER_TAG: String = "1.0.0"
@@ -59,6 +62,9 @@ internal object Constants {
 
     // Flags used when building unsigned packages
     val UNSIGNED_FLAGS: List<String> = listOf("-us", "-uc")
+
+    // Time zone the generated changelog entry is dated in
+    val CHANGELOG_ZONE: ZoneOffset = ZoneOffset.UTC
   }
 
   object ProcessExecution {

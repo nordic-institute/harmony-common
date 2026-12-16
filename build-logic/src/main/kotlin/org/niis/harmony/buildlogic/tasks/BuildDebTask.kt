@@ -21,6 +21,7 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import org.niis.harmony.buildlogic.internal.Constants
 import org.niis.harmony.buildlogic.internal.Mappers
+import org.niis.harmony.buildlogic.internal.utils.DebianChangelog
 import org.niis.harmony.buildlogic.internal.utils.DebianChangesFile
 import org.niis.harmony.buildlogic.internal.utils.ProcessRunner
 import org.niis.harmony.buildlogic.models.DebBuildMarker
@@ -62,6 +63,9 @@ abstract class BuildDebTask @Inject constructor(
 
   @get:Input
   abstract val packageName: Property<String>
+
+  @get:Input
+  abstract val debRevision: Property<Int>
 
   @get:Input
   abstract val distro: Property<String>
@@ -188,6 +192,15 @@ abstract class BuildDebTask @Inject constructor(
       from(debSource)
       into(workspace.debianDir)
     }
+
+    workspace.debianDir.resolve("changelog").writeText(
+      DebianChangelog.singleEntry(
+        controlText = workspace.debianDir.resolve("control").readText(),
+        debianVersion = DebianChangelog.version(version.get(), debRevision.get()),
+        epochSeconds = sourceDateEpoch.get(),
+        zone = Constants.DebianPackaging.CHANGELOG_ZONE
+      )
+    )
 
     validateInstallFile(workspace, stagingRoot)
     validateConffilesInStaging(workspace, stagingRoot)
