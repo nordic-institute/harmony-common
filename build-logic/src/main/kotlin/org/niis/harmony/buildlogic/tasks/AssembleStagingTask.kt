@@ -117,6 +117,9 @@ abstract class AssembleStagingTask @Inject constructor(
 
   private companion object {
     val JUNK_EXCLUDES = listOf("**/.DS_Store", "**/._*", "**/Thumbs.db", "**/desktop.ini")
+    val PLAIN_NAME = Regex("[A-Za-z0-9]+([._-][A-Za-z0-9]+)*")
+    val STAGING_ROOT = setOf("/", ".", "./")
+    val PATH_OF_PLAIN_NAMES = Regex("/?$PLAIN_NAME(/$PLAIN_NAME)*/?")
   }
 
   @TaskAction
@@ -136,6 +139,8 @@ abstract class AssembleStagingTask @Inject constructor(
       "Manifest fingerprint is blank. Caching may be ineffective. " +
       "(component='${component.get()}', scope='${scope.get()}', distro='${distro.orNull}')."
     }
+
+    requirePlainVarsValues()
 
     val outputDirectory = stagingDir.get().asFile.toPath()
     prepareOutputDirectory(outputDirectory)
@@ -157,6 +162,15 @@ abstract class AssembleStagingTask @Inject constructor(
     writeStagingFingerprint(outputDirectory, stagingFingerprint.get().asFile.toPath())
   }
 
+  private fun requirePlainVarsValues() {
+    vars.get().forEach { (name, value) ->
+      require(PLAIN_NAME.matches(value)) {
+        "Variable '$name' must be one plain name, letters and digits joined by single '.', '_' or '-': " +
+          "'$value' in ${manifestFile.get().asFile.absolutePath}"
+      }
+    }
+  }
+
   private fun prepareOutputDirectory(dir: Path) {
     if (Files.exists(dir)) {
       dir.toFile().deleteRecursively()
@@ -176,7 +190,7 @@ abstract class AssembleStagingTask @Inject constructor(
       }
 
       val sourceFiles = resolveSourceFiles(step.from, sourceIndexes)
-      val destinationPath = outputDirectory.resolve(normalizeAndValidatePath(step.into))
+      val destinationPath = outputDirectory.resolve(relativeDestination(step.into))
 
       when (step) {
         is Manifest.Copy -> handleCopy(step, sourceFiles, destinationPath, epochSeconds)
@@ -258,7 +272,7 @@ abstract class AssembleStagingTask @Inject constructor(
         routes.forEach { route ->
           val (routeIncludes, routeExcludes) = route.getFilters()
           failIfUnmatchedIncludes(routedLabel, routedTrees, routeIncludes, routeExcludes)
-          val routeDest = destination.resolve(normalizeAndValidatePath(route.into))
+          val routeDest = destination.resolve(relativeDestination(route.into))
           copyRoutedContent(baseDestination, routeDest, route, epochSeconds)
         }
       } finally {
@@ -384,13 +398,13 @@ abstract class AssembleStagingTask @Inject constructor(
     return files
   }
 
-  private fun normalizeAndValidatePath(path: String): Path {
-    val raw = path.trim().replace('\\', '/')
-    val normalized = raw.removePrefix("/").also {
-      require(!it.contains("..")) { "Destination 'into' must not contain '..': $path" }
+  private fun relativeDestination(into: String): Path {
+    require(into in STAGING_ROOT || PATH_OF_PLAIN_NAMES.matches(into)) {
+      "Destination 'into' must be '/', '.' or './' for the root, or plain names separated by single '/', " +
+        "each of letters and digits joined by single '.', '_' or '-': " +
+        "'$into' in ${manifestFile.get().asFile.absolutePath}"
     }
-
-    return Paths.get(normalized.ifBlank { "." })
+    return Paths.get(into.removePrefix("/"))
   }
 
   private fun Manifest.Unpack.getFilters(): Pair<List<String>, List<String>> = filterPair(include, exclude)
@@ -565,8 +579,7 @@ abstract class AssembleStagingTask @Inject constructor(
     })
   }
 
-  private fun String.isDirectoryHint(): Boolean =
-    endsWith("/") || endsWith("\\") || this == "." || this == "./" || this == "/"
+  private fun String.isDirectoryHint(): Boolean = this in STAGING_ROOT || endsWith("/")
 
   private fun writeStagingFingerprint(stagingRoot: Path, outFile: Path) {
     val parentDir = outFile.parent

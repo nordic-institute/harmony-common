@@ -200,6 +200,145 @@ class AssembleStagingTaskTest {
     assertEquals("component text", task.stagingDir.get().asFile.resolve("doc/CHANGELOG.md").readText())
   }
 
+  @Test
+  fun `a vars value that is not one plain name fails before staging anything`() {
+    val projectDir = createTempDir()
+    val values = listOf(
+      "", " ", " harmony-ap", ".", "..", "a..b", "/", "\\", "a/b", "a\\b", "/etc/x", "../../../../escaped"
+    )
+
+    val notRefused = values.filterNot { value ->
+      val task = overlayTask(projectDir, into = "/")
+      task.vars.set(mapOf("component" to value))
+      val message = refusalOf(task)
+      message != null && "'component'" in message && "'$value'" in message && "manifest.yml" in message &&
+        !task.stagingDir.get().asFile.exists()
+    }
+
+    assertEquals(emptyList(), notRefused)
+    assertFalse(projectDir.resolve("escaped").exists())
+  }
+
+  @Test
+  fun `a plain vars value replaces the path segment it names`() {
+    val projectDir = createTempDir()
+
+    listOf("harmony-ap", "harmony-smp", "Name_1.0").forEach { value ->
+      val task = overlayTask(projectDir, into = "/")
+      task.vars.set(mapOf("component" to value))
+
+      task.execute()
+
+      assertEquals(listOf("usr/lib/$value/lib/settings.conf"), stagedFiles(task))
+    }
+  }
+
+  @Test
+  fun `an into that is not the root or a path of plain names is refused in an entry and in a route`() {
+    val projectDir = createTempDir()
+    val outside = projectDir.resolve("outside")
+    val absolute = "/${outside.absolutePath}"
+    val destinations = listOf(
+      absolute, absolute.replace('/', '\\'), "", " ", " /x", "a//b", "a\\b", "./x", "a/./b",
+      "..", "../x", "/../x", "a/../b", "a..b"
+    )
+
+    val notRefusedInEntry = destinations.filterNot { into ->
+      namesIntoAndManifest(refusalOf(overlayTask(projectDir, into)), into)
+    }
+    val notRefusedInRoute = destinations.filterNot { into ->
+      namesIntoAndManifest(refusalOf(routeTask(projectDir, into)), into)
+    }
+
+    assertEquals(emptyList<String>() to emptyList(), notRefusedInEntry to notRefusedInRoute)
+    assertFalse(outside.exists())
+  }
+
+  @Test
+  fun `the root and a path of plain names are staged from an entry and from a route`() {
+    val projectDir = createTempDir()
+    val prefixByInto = mapOf(
+      "/" to "", "." to "", "./" to "", "usr/lib" to "usr/lib/", "/usr/lib/" to "usr/lib/", "/conf.d" to "conf.d/"
+    )
+
+    prefixByInto.forEach { (into, prefix) ->
+      val fromEntry = overlayTask(projectDir, into).apply { execute() }
+      assertEquals(listOf("${prefix}usr/lib/component/lib/settings.conf"), stagedFiles(fromEntry))
+
+      val fromRoute = routeTask(projectDir, into).apply { execute() }
+      assertEquals(listOf("${prefix}real.txt"), stagedFiles(fromRoute))
+    }
+  }
+
+  @Test
+  fun `a single file copied into a directory keeps its name`() {
+    val projectDir = createTempDir()
+    projectDir.resolve("notes.txt").writeText("notes")
+    val stagedByInto = mapOf(
+      "/" to "notes.txt", "." to "notes.txt", "./" to "notes.txt", "doc/" to "doc/notes.txt"
+    )
+
+    stagedByInto.forEach { (into, staged) ->
+      val task = configuredTask(
+        projectDir,
+        """
+        inputs:
+          - do: copy
+            from: "project:notes.txt"
+            into: '$into'
+        """.trimIndent(),
+        vendorZip = zipFile(projectDir, mapOf("present/real.txt" to "content")),
+        projectPath = "notes.txt"
+      )
+
+      task.execute()
+
+      assertEquals(listOf(staged), stagedFiles(task))
+    }
+  }
+
+  private fun overlayTask(projectDir: File, into: String): AssembleStagingTask {
+    projectDir.resolve("overlay-src/usr/lib/component/lib").apply { mkdirs() }
+      .resolve("settings.conf").writeText("overlay content")
+    return configuredTask(
+      projectDir,
+      """
+      inputs:
+        - do: copy
+          from: "project:overlay-src"
+          into: '$into'
+      """.trimIndent(),
+      vendorZip = zipFile(projectDir, mapOf("present/real.txt" to "content")),
+      projectPath = "overlay-src"
+    )
+  }
+
+  private fun routeTask(projectDir: File, into: String): AssembleStagingTask =
+    configuredTask(
+      projectDir,
+      """
+      inputs:
+        - do: unpack
+          from: "vendor:fixture"
+          into: .
+          routes:
+            - include: ["present/**"]
+              into: '$into'
+      """.trimIndent(),
+      vendorZip = zipFile(projectDir, mapOf("present/real.txt" to "content"))
+    )
+
+  private fun refusalOf(task: AssembleStagingTask): String? =
+    (runCatching { task.execute() }.exceptionOrNull() as? IllegalArgumentException)?.message
+
+  private fun namesIntoAndManifest(refusal: String?, into: String): Boolean =
+    refusal != null && "'$into'" in refusal && "manifest.yml" in refusal
+
+  private fun stagedFiles(task: AssembleStagingTask): List<String> {
+    val staging = task.stagingDir.get().asFile
+    return staging.walkTopDown().filter { it.isFile }.map { it.relativeTo(staging).invariantSeparatorsPath }.toList()
+  }
+
   private data class PomPin(val expectedSha256: String?, val sha256Origin: String?)
 
   private fun sha256Of(file: File): String =
