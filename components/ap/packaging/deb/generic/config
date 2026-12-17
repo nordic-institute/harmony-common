@@ -4,7 +4,7 @@ set -eo pipefail
 
 # Source confmodule before `set -u`. debconf in Jammy is not nounset-safe
 # https://salsa.debian.org/pkg-debconf/debconf/-/merge_requests/12
-# shellcheck disable=SC1091 # dpkg's debconf confmodule exists only on the target host, no repo copy to follow
+# shellcheck source=/dev/null # debconf's file, present on some hosts only
 . /usr/share/debconf/confmodule
 
 set -u
