@@ -159,26 +159,38 @@ object PluginWiring {
 
   private fun configureVendorRepositories(root: Project) {
     root.repositories.apply {
-      ivy {
-        name = "S6OverlayReleases"
-        url = root.uri("https://github.com/just-containers/s6-overlay/releases/download")
-        patternLayout { artifact("v[revision]/[artifact]-[classifier].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("s6-overlay", "s6-overlay") }
+      exclusiveContent {
+        forRepository {
+          ivy {
+            name = "S6OverlayReleases"
+            url = root.uri("https://github.com/just-containers/s6-overlay/releases/download")
+            patternLayout { artifact("v[revision]/[artifact]-[classifier].[ext]") }
+            metadataSources { artifact() }
+          }
+        }
+        filter { includeModule("s6-overlay", "s6-overlay") }
       }
-      ivy {
-        name = "LiquibaseReleases"
-        url = root.uri("https://github.com/liquibase/liquibase/releases/download")
-        patternLayout { artifact("v[revision]/liquibase-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("liquibase", "liquibase") }
+      exclusiveContent {
+        forRepository {
+          ivy {
+            name = "LiquibaseReleases"
+            url = root.uri("https://github.com/liquibase/liquibase/releases/download")
+            patternLayout { artifact("v[revision]/liquibase-[revision].[ext]") }
+            metadataSources { artifact() }
+          }
+        }
+        filter { includeModule("liquibase", "liquibase") }
       }
-      ivy {
-        name = "ApacheTomcatArchives10"
-        url = root.uri("https://archive.apache.org/dist/tomcat/tomcat-10")
-        patternLayout { artifact("v[revision]/bin/apache-tomcat-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("apache", "tomcat") }
+      exclusiveContent {
+        forRepository {
+          ivy {
+            name = "ApacheTomcatArchives10"
+            url = root.uri("https://archive.apache.org/dist/tomcat/tomcat-10")
+            patternLayout { artifact("v[revision]/bin/apache-tomcat-[revision].[ext]") }
+            metadataSources { artifact() }
+          }
+        }
+        filter { includeModule("apache", "tomcat") }
       }
       mavenCentral()
     }
