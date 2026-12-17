@@ -21,8 +21,6 @@ import org.gradle.jvm.toolchain.JavaToolchainService
 import org.gradle.process.ExecOperations
 import org.niis.harmony.buildlogic.internal.Constants
 import org.niis.harmony.buildlogic.internal.Mappers
-import org.niis.harmony.buildlogic.internal.env.HostInfoService
-import org.niis.harmony.buildlogic.internal.env.HostOs
 import org.niis.harmony.buildlogic.models.CompileMarker
 import java.io.File
 import javax.inject.Inject
@@ -134,13 +132,15 @@ abstract class CompileMavenComponentTask @Inject constructor(
   }
 
   private fun findMavenWrapper(repositoryDir: File): File {
-    val os = HostInfoService.detectOs()
-    val wrapperName = if (os == HostOs.WINDOWS) Constants.MavenBuild.WRAPPER_SCRIPT_WINDOWS else Constants.MavenBuild.WRAPPER_SCRIPT_UNIX
+    val osName = System.getProperty("os.name").orEmpty().lowercase()
+    val isWindows = !osName.contains("mac") && !osName.contains("darwin") &&
+      listOf("win", "msys", "mingw", "cygwin").any { osName.contains(it) }
+    val wrapperName = if (isWindows) Constants.MavenBuild.WRAPPER_SCRIPT_WINDOWS else Constants.MavenBuild.WRAPPER_SCRIPT_UNIX
 
     return repositoryDir.resolve(wrapperName).also {
       require(it.isFile) { "Maven wrapper not found at: ${it.absolutePath}" }
 
-      if (os != HostOs.WINDOWS && !it.canExecute()) {
+      if (!isWindows && !it.canExecute()) {
         logger.info("Making wrapper executable: {}", it.path)
         it.setExecutable(true)
       }
@@ -149,11 +149,12 @@ abstract class CompileMavenComponentTask @Inject constructor(
 
   private fun buildMavenArguments(): List<String> {
     val localRepoOverride = mavenLocalRepo.orNull?.trim().orEmpty().takeIf { it.isNotEmpty() }
-    val localRepoPath = localRepoOverride ?: temporaryDir.resolve("m2").absolutePath
 
     return buildList {
       addAll(Constants.MavenBuild.DEFAULT_ARGS)
-      add("${Constants.MavenBuild.LOCAL_REPO_PROPERTY}=$localRepoPath")
+      if (localRepoOverride != null) {
+        add("${Constants.MavenBuild.LOCAL_REPO_PROPERTY}=$localRepoOverride")
+      }
 
       val profiles = mavenProfiles.get().filter { it.isNotBlank() }
       if (profiles.isNotEmpty()) {

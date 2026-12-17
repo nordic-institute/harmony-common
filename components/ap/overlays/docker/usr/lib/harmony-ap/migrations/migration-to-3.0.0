@@ -1,0 +1,159 @@
+#!/bin/bash
+
+MIGRATION_3_0_0_ADAPTER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+readonly MIGRATION_3_0_0_ADAPTER_LIB_DIR
+# shellcheck source=components/shared/overlays/common/usr/lib/component/migrations/migration-to-3.0.0-secrets
+source "${MIGRATION_3_0_0_ADAPTER_LIB_DIR}/migration-to-3.0.0-secrets" || return 1
+# shellcheck source=components/shared/overlays/docker/usr/lib/component/lib/harmony-docker-directories
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/harmony-docker-directories" || return 1
+
+# The path the 2.x container called its configuration location.
+readonly MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME="/var/opt/harmony-ap/etc"
+
+migration_3_0_0_adapter::origin_config() {
+  printf '%s/etc' "${1%/}"
+}
+
+migration_3_0_0_adapter::origin_home() {
+  printf '%s' "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+}
+
+migration_3_0_0_adapter::refuse_before_connecting() {
+  migration_3_0_0_secrets::refuse_environment_launcher_settings JAVA_OPTS MAX_MEM
+}
+
+migration_3_0_0_adapter::prepare_directories() {
+  docker_directories::prepare_service_directory "${HARMONY_SECURITY_DIR}"
+  docker_directories::prepare_service_directory "${HARMONY_ENCRYPTION_KEY_DIR}"
+}
+
+# shellcheck disable=SC2034 # the locals below are output parameters, the migration helpers fill them in through namerefs
+migration_3_0_0_adapter::migrate_secrets() {
+  local origin="${1%/}"
+  local origin_config="${origin}/etc"
+  local legacy_secrets_dir="${origin}/shared/secrets"
+
+  local -A table_passwords=() table_blobs=() dir_passwords=()
+  local table_present=false
+  if migration_3_0_0_secrets::cluster_table_present; then
+    table_present=true
+    migration_3_0_0_secrets::read_cluster_database table_passwords table_blobs
+  fi
+  migration_3_0_0_secrets::read_cluster_files "${legacy_secrets_dir}" dir_passwords
+
+  local properties="${origin_config}/domibus.properties"
+  local server_xml="${origin}/conf/server.xml"
+
+  local identity_keystore_password="" identity_private_password="" identity_truststore_password=""
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.keystore.password"    identity_keystore_password || true
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.key.private.password" identity_private_password || true
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.truststore.password"  identity_truststore_password || true
+
+  local tls_keystore_password="" tls_truststore_password=""
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "keystorePass"   tls_keystore_password || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "truststorePass" tls_truststore_password || true
+
+  local identity_keystore_file="" identity_truststore_file="" tls_keystore_file="" tls_truststore_file=""
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.keystore.location"   identity_keystore_file || true
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.truststore.location" identity_truststore_file || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "keystoreFile"   tls_keystore_file || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "truststoreFile" tls_truststore_file || true
+
+  migration_3_0_0_adapter::merge_secret_source "SECURITY-KEYSTORE-PASSWORD" "${properties}" identity_keystore_password table_passwords dir_passwords
+  migration_3_0_0_adapter::merge_secret_source "SECURITY-TRUSTSTORE-PASSWORD" "${properties}" identity_truststore_password table_passwords dir_passwords
+  migration_3_0_0_adapter::merge_secret_source "TLS-KEYSTORE-PASSWORD" "${server_xml}" tls_keystore_password table_passwords dir_passwords
+  migration_3_0_0_adapter::merge_secret_source "TLS-TRUSTSTORE-PASSWORD" "${server_xml}" tls_truststore_password table_passwords dir_passwords
+
+  local admin_password="${table_passwords[ADMIN-PASSWORD]:-${dir_passwords[ADMIN-PASSWORD]:-}}"
+
+  migration_3_0_0_secrets::import_password_file "${HARMONY_IDENTITY_KEYSTORE_PATH}.password" \
+    "${identity_keystore_password}" "identity keystore"
+  migration_3_0_0_secrets::import_private_password_file "${HARMONY_IDENTITY_KEYSTORE_PATH}" \
+    "${identity_private_password}" "${identity_keystore_password}"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_IDENTITY_TRUSTSTORE_PATH}.password" \
+    "${identity_truststore_password}" "identity truststore"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_TLS_KEYSTORE_PATH}.password" \
+    "${tls_keystore_password}" "TLS keystore"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_TLS_TRUSTSTORE_PATH}.password" \
+    "${tls_truststore_password}" "TLS truststore"
+
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${identity_keystore_file}" \
+    "${HARMONY_IDENTITY_KEYSTORE_PATH}" "identity keystore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${identity_truststore_file}" \
+    "${HARMONY_IDENTITY_TRUSTSTORE_PATH}" "identity truststore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${tls_keystore_file}" \
+    "${HARMONY_TLS_KEYSTORE_PATH}" "TLS keystore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${tls_truststore_file}" \
+    "${HARMONY_TLS_TRUSTSTORE_PATH}" "TLS truststore"
+
+  migration_3_0_0_secrets::import_store_blob "${HARMONY_IDENTITY_KEYSTORE_PATH:-}" \
+    "${table_blobs[SECURITY-KEYSTORE-FILE]:-}" "identity keystore"
+  migration_3_0_0_secrets::import_store_blob "${HARMONY_IDENTITY_TRUSTSTORE_PATH:-}" \
+    "${table_blobs[SECURITY-TRUSTSTORE-FILE]:-}" "identity truststore"
+  migration_3_0_0_secrets::import_store_blob "${HARMONY_TLS_KEYSTORE_PATH:-}" \
+    "${table_blobs[TLS-KEYSTORE-FILE]:-}" "TLS keystore"
+  migration_3_0_0_secrets::import_store_blob "${HARMONY_TLS_TRUSTSTORE_PATH:-}" \
+    "${table_blobs[TLS-TRUSTSTORE-FILE]:-}" "TLS truststore"
+
+  migration_3_0_0_secrets::verify_imported
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_IDENTITY_KEYSTORE_PATH:-}" \
+    "${HARMONY_IDENTITY_KEYSTORE_TYPE:-}" "${identity_keystore_password}" "identity keystore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_IDENTITY_TRUSTSTORE_PATH:-}" \
+    "${HARMONY_IDENTITY_TRUSTSTORE_TYPE:-}" "${identity_truststore_password}" "identity truststore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_TLS_KEYSTORE_PATH:-}" \
+    "${HARMONY_TLS_KEYSTORE_TYPE:-}" "${tls_keystore_password}" "TLS keystore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_TLS_TRUSTSTORE_PATH:-}" \
+    "${HARMONY_TLS_TRUSTSTORE_TYPE:-}" "${tls_truststore_password}" "TLS truststore"
+
+  if [[ -z "${admin_password}" ]]; then
+    common::log INFO "secret migration: no stored admin password exists in this 2.x deployment. Your existing admin credentials stay valid, and the initial-admin-credentials file written on first start does not apply to migrated systems. Set HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD to enable PMode upload automation."
+  fi
+
+  if [[ "${table_present}" == true ]]; then
+    migration_3_0_0_secrets::drop_cluster_tables
+  fi
+  migration_3_0_0_secrets::remove_cluster_files "${legacy_secrets_dir}"
+
+  if [[ -f "${origin_config}/internal/encrypt/encrypted.key" ]]; then
+    migration_3_0_0_secrets::relocate_key_file "${origin_config}/internal/encrypt/encrypted.key" \
+      "${HARMONY_ENCRYPTION_KEY_DIR}/encrypted.key" "property-encryption key"
+    migration_3_0_0_secrets::retire_path "${origin_config}/internal/encrypt"
+  fi
+}
+
+# The volume file is the value the 2.x node actually ran with: the old init
+# read it before the propagated copy and hand edits never re-stored it.
+migration_3_0_0_adapter::merge_secret_source() {
+  local ref_migration_3_0_0_adapter_merge_secret_source_key="$1" ref_migration_3_0_0_adapter_merge_secret_source_live_source="$2"
+  local -n ref_migration_3_0_0_adapter_merge_secret_source_merged="$3"
+  local -n ref_migration_3_0_0_adapter_merge_secret_source_table_passwords="$4"
+  local -n ref_migration_3_0_0_adapter_merge_secret_source_dir_passwords="$5"
+
+  local ref_migration_3_0_0_adapter_merge_secret_source_propagated="${ref_migration_3_0_0_adapter_merge_secret_source_table_passwords[${ref_migration_3_0_0_adapter_merge_secret_source_key}]:-${ref_migration_3_0_0_adapter_merge_secret_source_dir_passwords[${ref_migration_3_0_0_adapter_merge_secret_source_key}]:-}}"
+  if [[ -z "${ref_migration_3_0_0_adapter_merge_secret_source_merged}" ]]; then
+    ref_migration_3_0_0_adapter_merge_secret_source_merged="${ref_migration_3_0_0_adapter_merge_secret_source_propagated}"
+    return 0
+  fi
+  if [[ -n "${ref_migration_3_0_0_adapter_merge_secret_source_propagated}" && "${ref_migration_3_0_0_adapter_merge_secret_source_propagated}" != "${ref_migration_3_0_0_adapter_merge_secret_source_merged}" ]]; then
+    common::log WARN "secret migration: the propagated 2.x copy of '${ref_migration_3_0_0_adapter_merge_secret_source_key}' differs from the live value in '${ref_migration_3_0_0_adapter_merge_secret_source_live_source}'. The live value was imported."
+  fi
+}
+
+migration_3_0_0_adapter::notices() {
+  common::log WARN "The 2.x broker configuration etc/internal/activemq.xml of this volume is conserved but not read. Harmony 3.0.0 builds its broker from its own file. Adapt the customizations you still need there or declare HARMONY_BROKER_CONFIG_PATH."
+
+  migration_3_0_0_secrets::notice_embedded_broker_jmx_account
+  migration_3_0_0_secrets::notice_external_broker
+
+  if [[ "${HARMONY_CLUSTER_ENABLED:-}" == "true" ]] \
+     && ! migration_3_0_0_secrets::operator_declared HARMONY_SERVER_TLS_MODE; then
+    common::log WARN "This node runs in a cluster and 3.0.0 no longer infers TLS termination from it: it serves TLS on port 8443. If a load balancer terminates TLS set HARMONY_SERVER_TLS_MODE=offloaded before the first start (the port becomes 8080)."
+  fi
+}
+
+migration_3_0_0_adapter::complete() {
+  local properties="${1%/}/etc/domibus.properties"
+  mv -f "${properties}" "${properties}.imported" \
+    || common::die "Cannot rename ${properties} to ${properties}.imported, so the volume still holds a pending 2.x configuration. Correct the cause of the rename failure. Restore the coherent database and external-material backup before repeating the migration."
+  common::log INFO "The 2.x configuration file is kept as ${properties}.imported."
+}

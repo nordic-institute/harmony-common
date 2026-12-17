@@ -1,0 +1,116 @@
+services:
+  nginx:
+    image: nginx:1.29-alpine
+    depends_on:
+      - harmony-ap-luke
+      - harmony-ap-leia
+    ports:
+      - "8443:443"
+    volumes:
+      - './nginx.conf:/etc/nginx/nginx.conf:ro'
+      - './certs:/etc/nginx/certs:ro'
+
+  harmony-ap-luke:
+    image: niis/harmony-ap:3.0.0
+    depends_on:
+      - harmony-db
+      - harmony-broker-gandalf
+      - harmony-broker-frodo
+    environment:
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_IDENTITY_KEY_ALIAS=harmony-ap
+      - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
+      - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
+      - HARMONY_CLUSTER_ENABLED=true
+      - HARMONY_NODE_ID=luke
+      - HARMONY_BROKER_HOST=harmony-broker-gandalf,harmony-broker-frodo
+      - HARMONY_BROKER_NAME=gandalf,frodo
+      - HARMONY_BROKER_USER=admin
+      - HARMONY_BROKER_PASSWORD=changeme
+    restart: unless-stopped
+    volumes:
+      - harmony-ap-security:/var/lib/harmony-ap/security
+      - harmony-ap-luke-data:/var/lib/harmony-ap
+    stop_grace_period: 130s
+
+  harmony-ap-leia:
+    image: niis/harmony-ap:3.0.0
+    depends_on:
+      - harmony-db
+      - harmony-broker-gandalf
+      - harmony-broker-frodo
+    environment:
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_IDENTITY_KEY_ALIAS=harmony-ap
+      - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
+      - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
+      - HARMONY_CLUSTER_ENABLED=true
+      - HARMONY_NODE_ID=leia
+      - HARMONY_BROKER_HOST=harmony-broker-gandalf,harmony-broker-frodo
+      - HARMONY_BROKER_NAME=gandalf,frodo
+      - HARMONY_BROKER_USER=admin
+      - HARMONY_BROKER_PASSWORD=changeme
+    restart: unless-stopped
+    volumes:
+      - harmony-ap-security:/var/lib/harmony-ap/security
+      - harmony-ap-leia-data:/var/lib/harmony-ap
+    stop_grace_period: 130s
+
+  harmony-broker-gandalf:
+    image: apache/activemq-classic:5.18.7
+    environment:
+      - ACTIVEMQ_CONNECTION_USER=admin
+      - ACTIVEMQ_CONNECTION_PASSWORD=changeme
+      - ACTIVEMQ_JMX_USER=admin
+      - ACTIVEMQ_JMX_PASSWORD=changeme
+      - ACTIVEMQ_WEB_USER=webadmin
+      - ACTIVEMQ_WEB_PASSWORD=changeme
+      - ACTIVEMQ_DATA=/var/opt/apache-activemq
+      - ACTIVEMQ_TMP=/var/tmp
+    volumes:
+      - ./activemq-gandalf.xml:/opt/apache-activemq/conf/activemq.xml:ro
+      - harmony-jms-data:/var/opt/apache-activemq
+
+  harmony-broker-frodo:
+    image: apache/activemq-classic:5.18.7
+    environment:
+      - ACTIVEMQ_CONNECTION_USER=admin
+      - ACTIVEMQ_CONNECTION_PASSWORD=changeme
+      - ACTIVEMQ_JMX_USER=admin
+      - ACTIVEMQ_JMX_PASSWORD=changeme
+      - ACTIVEMQ_WEB_USER=webadmin
+      - ACTIVEMQ_WEB_PASSWORD=changeme
+      - ACTIVEMQ_DATA=/var/opt/apache-activemq
+      - ACTIVEMQ_TMP=/var/tmp
+    volumes:
+      - ./activemq-frodo.xml:/opt/apache-activemq/conf/activemq.xml:ro
+      - harmony-jms-data:/var/opt/apache-activemq
+
+  harmony-db:
+    image: mysql:8
+    environment:
+      - MYSQL_RANDOM_ROOT_PASSWORD=true
+      - MYSQL_DATABASE=harmony_ap
+      - MYSQL_USER=harmony_ap
+      - MYSQL_PASSWORD=changeme
+    command:
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_bin"
+    restart: on-failure
+    volumes:
+      - harmony-db-data:/var/lib/mysql
+
+volumes:
+  harmony-ap-security:
+  harmony-ap-luke-data:
+  harmony-ap-leia-data:
+  harmony-db-data:
+  harmony-jms-data:

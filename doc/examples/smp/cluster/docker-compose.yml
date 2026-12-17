@@ -1,0 +1,90 @@
+services:
+  nginx:
+    image: nginx:1.29-alpine
+    depends_on:
+      - harmony-smp-luke
+      - harmony-smp-leia
+    ports:
+      - "8443:443"
+    volumes:
+      - './nginx.conf:/etc/nginx/nginx.conf:ro'
+      - './certs:/etc/nginx/certs:ro'
+    networks:
+      default:
+        ipv4_address: 10.89.55.10
+
+  harmony-smp-luke:
+    image: niis/harmony-smp:3.0.0
+    depends_on:
+      - harmony-db
+    environment:
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_PASSWORD=changeme
+      - HARMONY_CLUSTER_ENABLED=true
+      # Nginx terminates TLS and reaches this node over HTTP on 8080.
+      # Trust only its fixed address and the headers nginx.conf overwrites.
+      - HARMONY_SERVER_TLS_MODE=offloaded
+      - HARMONY_HTTP_FORWARDED_HEADERS_ENABLED=true
+      - HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.55\.10
+      - HARMONY_NODE_ID=luke
+    restart: unless-stopped
+    volumes:
+      - harmony-smp-security:/var/lib/harmony-smp/security
+      - harmony-smp-luke-data:/var/lib/harmony-smp
+    # Must be at least HARMONY_SHUTDOWN_TIMEOUT (default 120s) + 5s so the
+    # graceful shutdown completes before Docker forcibly terminates the
+    # container.
+    stop_grace_period: 130s
+
+  harmony-smp-leia:
+    image: niis/harmony-smp:3.0.0
+    depends_on:
+      - harmony-db
+    environment:
+      - HARMONY_DB_HOST=harmony-db
+      # The database of this example serves no certificate the node can verify.
+      - HARMONY_DB_TLS_MODE=preferred
+      - HARMONY_DB_PASSWORD=changeme
+      - HARMONY_CLUSTER_ENABLED=true
+      # Nginx terminates TLS and reaches this node over HTTP on 8080.
+      # Trust only its fixed address and the headers nginx.conf overwrites.
+      - HARMONY_SERVER_TLS_MODE=offloaded
+      - HARMONY_HTTP_FORWARDED_HEADERS_ENABLED=true
+      - HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.55\.10
+      - HARMONY_NODE_ID=leia
+    restart: unless-stopped
+    volumes:
+      - harmony-smp-security:/var/lib/harmony-smp/security
+      - harmony-smp-leia-data:/var/lib/harmony-smp
+    # Must be at least HARMONY_SHUTDOWN_TIMEOUT (default 120s) + 5s so the
+    # graceful shutdown completes before Docker forcibly terminates the
+    # container.
+    stop_grace_period: 130s
+
+  harmony-db:
+    image: mysql:8
+    environment:
+      - MYSQL_RANDOM_ROOT_PASSWORD=true
+      - MYSQL_DATABASE=harmony_smp
+      - MYSQL_USER=harmony_smp
+      - MYSQL_PASSWORD=changeme
+    command:
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_bin"
+    restart: on-failure
+    volumes:
+      - harmony-db-data:/var/lib/mysql
+
+volumes:
+  harmony-smp-security:
+  harmony-smp-luke-data:
+  harmony-smp-leia-data:
+  harmony-db-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.89.55.0/24

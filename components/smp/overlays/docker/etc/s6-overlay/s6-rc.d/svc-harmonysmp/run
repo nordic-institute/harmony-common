@@ -1,0 +1,30 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-jvm
+source /usr/lib/harmony-smp/lib/harmony-jvm || exit 1
+
+trap common::report_errexit ERR
+
+# Tomcat refuses to bind the readiness socket when its path already exists
+if [[ -S "${HARMONY_SERVER_LOCAL_SOCKET_PATH}" ]]; then
+  rm -f "${HARMONY_SERVER_LOCAL_SOCKET_PATH}"
+elif [[ -e "${HARMONY_SERVER_LOCAL_SOCKET_PATH}" ]]; then
+  common::die "HARMONY_SERVER_LOCAL_SOCKET_PATH='${HARMONY_SERVER_LOCAL_SOCKET_PATH}' exists and is not a socket, so the readiness channel cannot bind there. Point the row at a free path or remove what occupies it."
+fi
+
+umask 0027
+
+# shellcheck disable=SC2034 # the launch reads it through the name it is given
+platform_args=(
+  "-Djava.io.tmpdir=${HARMONY_SERVER_TEMP_DIR}"
+  "-Djava.rmi.server.hostname=127.0.0.1"
+  "-Djava.util.logging.config.file=${HARMONY_CONFIG_DIR}/tomcat/logging.properties"
+  "-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager"
+  "-Dcatalina.base=${HARMONY_DATA_DIR}/tomcat"
+  "-Dcatalina.home=${HARMONY_HOME_DIR}/tomcat"
+  -classpath
+  "${HARMONY_HOME_DIR}/tomcat/bin/bootstrap.jar:${HARMONY_HOME_DIR}/tomcat/bin/tomcat-juli.jar"
+)
+jvm::launch smp java platform_args

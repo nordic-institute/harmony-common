@@ -3,42 +3,10 @@ Type: note
 Description: Reconfiguration notice
   Reconfiguration updates connection parameters and service settings.
   .
-  Database: if you change connection parameters, ensure the target
+  Database: if you change connection parameters for either the main
+  Access Point database or the scheduler database, ensure the target
   database is properly set up. The package will not create schemas
   or run migrations during reconfiguration.
-  .
-  Certificates: you will be given the option to rotate the security
-  and TLS certificates independently. Rotating a certificate backs
-  up the current keystore and generates a new key pair.
-
-Template: harmony-ap/rotate_security_keystore
-Type: boolean
-Default: false
-Description: Rotate the AP security certificate?
-  The security certificate is used for AS4 message signing,
-  encryption, and authentication between access points.
-  This will back up the current security keystore and generate
-  a new key pair. The truststore (partner certificates) is preserved.
-
-Template: harmony-ap/rotate_tls_keystore
-Type: boolean
-Default: false
-Description: Rotate the TLS certificate?
-  This will back up the current TLS keystore and generate
-  a new key pair and server certificate.
-
-Template: harmony-ap/usedynamicdiscovery
-Type: boolean
-Default: false
-Description: Enable SML/SMP dynamic discovery?
-  Enables automatic endpoint discovery for AS4 messaging
-  via the Service Metadata Locator (SML).
-
-Template: harmony-ap/smlzone
-Type: string
-Description: SML zone for dynamic discovery
-  The SML zone identifies the network used for dynamic partner
-  discovery (e.g. edelivery.tech.ec.europa.eu).
 
 Template: harmony-ap/adminuser
 Type: string
@@ -52,23 +20,34 @@ Description: Administrator initial password
 
 Template: harmony-ap/serverdn
 Type: string
-Description: Server TLS certificate distinguished name
-  Identifies this server in TLS connections.
-  Format: CN=hostname (e.g. CN=ap.example.com)
+Description: HTTPS server certificate subject (DN)
+  The distinguished name placed in the TLS certificate this server
+  presents to clients. Use the LDAP DN syntax accepted by keytool, with
+  the most specific relative distinguished name (RDN) first, for example
+  CN=ap.example.org, O=My Organisation, C=FI. Harmony parses the value as
+  an X.500 name and renders it in the JDK's RFC 2253 form, so an
+  equivalent spelling may be displayed differently. Preserve the RDN
+  sequence because changing it changes the X.500 name. Leave blank to use
+  ${default}.
 
 Template: harmony-ap/serversan
 Type: string
-Description: Server TLS certificate subject alternative name
-  Additional hostnames or IPs that clients use to verify the
-  server identity.
-  Format: DNS:hostname (e.g. DNS:ap.example.com)
+Description: HTTPS server certificate subject alternative name (SAN)
+  The hostnames or IP addresses clients use to reach this server,
+  placed in the TLS certificate so their identity checks pass. Leave
+  blank to use ${default}.
 
 Template: harmony-ap/securitydn
 Type: string
-Description: Security certificate distinguished name
-  The security certificate is used for AS4 message signing
-  and encryption between access points.
-  Format: CN=name (e.g. CN=selfsigned)
+Description: AS4 message signing certificate subject (DN)
+  The distinguished name of the certificate that signs AS4 messages
+  exchanged with other access points. Use the LDAP DN syntax accepted by
+  keytool, with the most specific relative distinguished name (RDN)
+  first, for example CN=org1_gw, O=My Organisation, C=FI. Harmony parses
+  the value as an X.500 name and renders it in the JDK's RFC 2253 form,
+  so an equivalent spelling may be displayed differently. Preserve the
+  RDN sequence because changing it changes the X.500 name. Leave blank to
+  use ${default}.
 
 Template: harmony-ap/partyname
 Type: string
@@ -79,7 +58,9 @@ Description: Party name
 Template: harmony-ap/tomcatport
 Type: string
 Default: 8443
-Description: Web server HTTPS port
+Description: HTTPS port
+  The port the web server listens on for HTTPS when it terminates TLS
+  itself.
 
 Template: harmony-ap/database-host
 Type: string
@@ -104,17 +85,83 @@ Template: harmony-ap/database-schema
 Type: string
 Default: harmony_ap
 Description: Database schema name
-  When using a remote database, the schema must exist.
+  When using a remote database, the schema must exist. On a local
+  database the installer creates it under this name.
 
 Template: harmony-ap/database-user
 Type: string
 Default: harmony_ap
 Description: Database user name
   When using a remote database, the database user must exist
-  and have rights to the "${db_schema}" database schema.
+  and have rights to the "${db_schema}" database schema. On a local
+  database the installer creates this user and grants it that schema.
 
 Template: harmony-ap/database-password
 Type: password
 Description: Database user password
-  Leave blank to keep the existing password or to generate
-  a random password during a fresh installation.
+  Leave blank to keep the existing password, or to generate a random
+  one on a fresh installation against a local database. On a remote
+  database a value must be supplied: the installer cannot create the
+  database user on a server it does not control, so a generated random
+  could not match the remote configuration.
+
+Template: harmony-ap/scheduler-separate-db
+Type: boolean
+Default: false
+Description: Use a separate database for the scheduler?
+  Advanced. Routes the scheduler tables to a database distinct from
+  the main Access Point database. Most deployments keep both schemas
+  in the same database. Enabling this requires supplying the
+  scheduler database connection details that follow.
+
+Template: harmony-ap/scheduler-database-host
+Type: string
+Default: localhost
+Description: Scheduler database host
+  Use localhost for a database running on this machine. A local
+  schema and user will be provisioned alongside the Access Point
+  database during a fresh installation.
+
+Template: harmony-ap/scheduler-database-type
+Type: select
+Choices: mysql, mariadb
+Default: mysql
+Description: Scheduler database server type
+  Both MySQL 8.x and MariaDB 10.6+ are supported. On a fresh installation
+  against a local scheduler database, the installer reads this from the
+  server it provisions on. A reconfiguration applies the value selected
+  here.
+
+Template: harmony-ap/scheduler-database-port
+Type: string
+Default: 3306
+Description: Scheduler database port
+  Must match database configuration.
+
+Template: harmony-ap/scheduler-database-schema
+Type: string
+Default: harmony_ap_scheduler
+Description: Scheduler database schema name
+  When using a remote database, the schema must exist.
+
+Template: harmony-ap/scheduler-database-user
+Type: string
+Default: harmony_ap_scheduler
+Description: Scheduler database user name
+  Set this to the Access Point database user to share the AP
+  database identity (one identity per password): the scheduler then
+  runs as the AP user against the scheduler schema, and the AP
+  password is reused automatically. Use a distinct value to isolate
+  the scheduler with its own database user. On a remote database
+  that user must already exist with rights on the scheduler schema.
+
+Template: harmony-ap/scheduler-database-password
+Type: password
+Description: Scheduler database user password
+  Leave blank to keep the existing password. When the scheduler user
+  matches the Access Point database user on the same host (same
+  database identity), blank inherits the AP password automatically.
+  With a distinct scheduler user, blank generates a random password
+  on a fresh installation against a local database. On a remote
+  database, or for any upgrade or reconfiguration, a value must be
+  supplied.

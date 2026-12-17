@@ -1,0 +1,48 @@
+#!/bin/bash
+# harmony-env-computes-smp: SMP-specific compute functions.
+
+[[ -n "${LIB_COMPUTES_SMP_INCLUDED:-}" ]] && return 0
+readonly LIB_COMPUTES_SMP_INCLUDED=1
+
+computes_smp::compute_sso_cas() {
+  local origin="${HARMONY_AUTH_CONSOLE_SSO_CAS_CALLBACK_ORIGIN:-}"
+  [[ -n "${origin}" && -z "${HARMONY_AUTH_CONSOLE_SSO_CAS_CALLBACK_URL:-}" ]] || return 0
+  local cas_route="/ui/public/rest/security/cas"
+  env::emit_superseding HARMONY_AUTH_CONSOLE_SSO_CAS_CALLBACK_URL "${origin%/}${cas_route}"
+}
+
+computes_smp::compute_db_pool_wait() {
+  local wait="${HARMONY_DB_POOL_CONNECTION_TIMEOUT}"
+  if [[ "${wait}" != -1 ]]; then
+    wait="$(common::duration_in ms "${wait}")" || return 1
+  fi
+  common::emit_forced HARMONY_DB_POOL_CONNECTION_TIMEOUT_MS "${wait}" HARMONY_DB_POOL_CONNECTION_TIMEOUT
+}
+
+computes_smp::validate_jwt_bundle_key_source() {
+  [[ ",${HARMONY_AUTH_AUTOMATION_TYPES:-}," == *",JWT,"* ]] || return 0
+
+  local count=0
+  [[ -n "${HARMONY_AUTH_AUTOMATION_JWT_KEY_PUBLIC:-}" ]] && count=$((count + 1))
+  [[ -n "${HARMONY_AUTH_AUTOMATION_JWT_JWKS_URI:-}" ]] && count=$((count + 1))
+  [[ -n "${HARMONY_AUTH_AUTOMATION_JWT_ISSUER_LOCATION:-}" ]] && count=$((count + 1))
+
+  case ${count} in
+    0)
+      common::die "HARMONY_AUTH_AUTOMATION_TYPES contains JWT but no verification key source is set. Set exactly one of HARMONY_AUTH_AUTOMATION_JWT_KEY_PUBLIC, HARMONY_AUTH_AUTOMATION_JWT_JWKS_URI, or HARMONY_AUTH_AUTOMATION_JWT_ISSUER_LOCATION."
+      ;;
+    1) ;;
+    *)
+      common::die "HARMONY_AUTH_AUTOMATION_JWT verification key source is not unique. Exactly one of HARMONY_AUTH_AUTOMATION_JWT_KEY_PUBLIC, HARMONY_AUTH_AUTOMATION_JWT_JWKS_URI, or HARMONY_AUTH_AUTOMATION_JWT_ISSUER_LOCATION must be set, and the others must remain empty."
+      ;;
+  esac
+
+  local mtls_bound
+  if ! mtls_bound="$(common::normalize_boolean "${HARMONY_AUTH_AUTOMATION_JWT_MTLS_CERT_BOUND_ENABLED:-false}")"; then
+    common::die "Invalid HARMONY_AUTH_AUTOMATION_JWT_MTLS_CERT_BOUND_ENABLED: '${HARMONY_AUTH_AUTOMATION_JWT_MTLS_CERT_BOUND_ENABLED:-}' (expected true|false)."
+  fi
+  if [[ "${mtls_bound}" == "true" ]]; then
+    [[ ",${HARMONY_AUTH_AUTOMATION_TYPES:-}," == *",CERTIFICATE,"* ]] \
+      || common::die "HARMONY_AUTH_AUTOMATION_JWT_MTLS_CERT_BOUND_ENABLED=true requires HARMONY_AUTH_AUTOMATION_TYPES to additionally contain CERTIFICATE (current value: '${HARMONY_AUTH_AUTOMATION_TYPES:-}')."
+  fi
+}

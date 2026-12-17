@@ -1,5 +1,6 @@
 package org.niis.harmony.buildlogic.tasks
 
+import org.apache.commons.codec.digest.DigestUtils
 import org.gradle.api.Action
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
@@ -25,6 +26,7 @@ import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import org.niis.harmony.buildlogic.internal.utils.ManifestParser
 import org.niis.harmony.buildlogic.models.ArtifactReference
+import org.niis.harmony.buildlogic.models.ComponentReference
 import org.niis.harmony.buildlogic.models.Manifest
 import org.niis.harmony.buildlogic.models.ManifestReference
 import org.niis.harmony.buildlogic.models.ProjectReference
@@ -87,6 +89,12 @@ abstract class AssembleStagingTask @Inject constructor(
   @get:Nested
   abstract val projectPaths: ListProperty<AliasedPathInput>
 
+  @get:Nested
+  abstract val componentPaths: ListProperty<AliasedPathInput>
+
+  @get:Internal
+  abstract val componentRepoDir: DirectoryProperty
+
   @get:Input
   abstract val vars: MapProperty<String, String>
 
@@ -102,9 +110,17 @@ abstract class AssembleStagingTask @Inject constructor(
 
   private data class SourceIndexes(
     val artifacts: Map<String, File>,
-    val vendors: Map<String, File>,
-    val projectPaths: Map<String, List<File>>
+    val projectPaths: Map<String, List<File>>,
+    val componentPaths: Map<String, List<File>>,
+    val vendors: Map<String, File>
   )
+
+  private companion object {
+    val JUNK_EXCLUDES = listOf("**/.DS_Store", "**/._*", "**/Thumbs.db", "**/desktop.ini")
+    val PLAIN_NAME = Regex("[A-Za-z0-9]+([._-][A-Za-z0-9]+)*")
+    val STAGING_ROOT = setOf("/", ".", "./")
+    val PATH_OF_PLAIN_NAMES = Regex("/?$PLAIN_NAME(/$PLAIN_NAME)*/?")
+  }
 
   @TaskAction
   fun execute() {
@@ -123,6 +139,8 @@ abstract class AssembleStagingTask @Inject constructor(
       "Manifest fingerprint is blank. Caching may be ineffective. " +
       "(component='${component.get()}', scope='${scope.get()}', distro='${distro.orNull}')."
     }
+
+    requirePlainVarsValues()
 
     val outputDirectory = stagingDir.get().asFile.toPath()
     prepareOutputDirectory(outputDirectory)
@@ -144,6 +162,15 @@ abstract class AssembleStagingTask @Inject constructor(
     writeStagingFingerprint(outputDirectory, stagingFingerprint.get().asFile.toPath())
   }
 
+  private fun requirePlainVarsValues() {
+    vars.get().forEach { (name, value) ->
+      require(PLAIN_NAME.matches(value)) {
+        "Variable '$name' must be one plain name, letters and digits joined by single '.', '_' or '-': " +
+          "'$value' in ${manifestFile.get().asFile.absolutePath}"
+      }
+    }
+  }
+
   private fun prepareOutputDirectory(dir: Path) {
     if (Files.exists(dir)) {
       dir.toFile().deleteRecursively()
@@ -163,7 +190,7 @@ abstract class AssembleStagingTask @Inject constructor(
       }
 
       val sourceFiles = resolveSourceFiles(step.from, sourceIndexes)
-      val destinationPath = outputDirectory.resolve(normalizeAndValidatePath(step.into))
+      val destinationPath = outputDirectory.resolve(relativeDestination(step.into))
 
       when (step) {
         is Manifest.Copy -> handleCopy(step, sourceFiles, destinationPath, epochSeconds)
@@ -186,6 +213,7 @@ abstract class AssembleStagingTask @Inject constructor(
         fileSystemOperations.copy {
           from(source)
           into(finalDestDir.toFile())
+          exclude(JUNK_EXCLUDES)
           applyVarsToRelativePath(this, activeVars)
           includeEmptyDirs = false
         }
@@ -195,6 +223,7 @@ abstract class AssembleStagingTask @Inject constructor(
         fileSystemOperations.copy {
           from(source)
           into(finalDestFile.parent.toFile())
+          exclude(JUNK_EXCLUDES)
           rename { finalDestFile.fileName.toString() }
           includeEmptyDirs = false
         }
@@ -219,12 +248,14 @@ abstract class AssembleStagingTask @Inject constructor(
       step.from, step.into, stripComponents, includes.size, excludes.size, hasRoutes
     )
 
-    sources.forEach { sourceFile ->
-      val fileTree = createFileTreeFromArchive(sourceFile)
+    val sourceTrees = sources.map { createFileTreeFromArchive(it) }
+    failIfUnmatchedIncludes("archive '${step.from}'", sourceTrees, includes, excludes)
 
+    sourceTrees.forEach { fileTree ->
       fileSystemOperations.copy {
         from(fileTree)
         applyFilters(this, includes, excludes)
+        exclude(JUNK_EXCLUDES)
         applyStripping(this, stripComponents)
         applyVarsToRelativePath(this, vars.get())
         into(baseDestination.toFile())
@@ -236,12 +267,44 @@ abstract class AssembleStagingTask @Inject constructor(
 
     if (hasRoutes) {
       try {
+        val routedTrees = listOf(layout.files(baseDestination.toFile()).asFileTree)
+        val routedLabel = "unpacked '${step.from}'"
         routes.forEach { route ->
-          val routeDest = destination.resolve(normalizeAndValidatePath(route.into))
+          val (routeIncludes, routeExcludes) = route.getFilters()
+          failIfUnmatchedIncludes(routedLabel, routedTrees, routeIncludes, routeExcludes)
+          val routeDest = destination.resolve(relativeDestination(route.into))
           copyRoutedContent(baseDestination, routeDest, route, epochSeconds)
         }
       } finally {
         baseDestination.toFile().deleteRecursively()
+      }
+    }
+  }
+
+  private fun failIfUnmatchedIncludes(
+    source: String,
+    trees: List<FileTree>,
+    includes: List<String>,
+    excludes: List<String>,
+  ) {
+    if (includes.isEmpty()) return
+    for (pattern in includes) {
+      val matched = trees.any { tree ->
+        tree.matching {
+          include(pattern)
+          if (excludes.isNotEmpty()) exclude(excludes)
+          exclude(JUNK_EXCLUDES)
+        }.files.isNotEmpty()
+      }
+      if (!matched) {
+        throw GradleException(
+          """
+          Manifest include pattern matched 0 files.
+            Pattern:  '$pattern'
+            Base:     $source
+            Manifest: ${manifestFile.get().asFile.absolutePath}
+          """.trimIndent()
+        )
       }
     }
   }
@@ -258,6 +321,7 @@ abstract class AssembleStagingTask @Inject constructor(
     fileSystemOperations.copy {
       from(sourceDir.toFile())
       applyFilters(this, includes, excludes)
+      exclude(JUNK_EXCLUDES)
       if (!commonPrefixSegments.isNullOrEmpty()) {
         applyPrefixStripping(this, commonPrefixSegments)
       }
@@ -271,13 +335,36 @@ abstract class AssembleStagingTask @Inject constructor(
 
   private fun buildSourceIndexes(): SourceIndexes {
     val artifacts = artifactClasspath.get().associate { it.alias.get() to it.file.get().asFile }
-    val vendors = vendorFiles.get().associate { it.alias.get() to it.file.get().asFile }
     val projectPaths = projectPaths.get().associate { bean ->
       val base = layout.projectDirectory.file(bean.relBasePath.get()).asFile
       bean.alias.get() to listOf(base)
     }
+    val componentPaths = componentPaths.get().associate { bean ->
+      val base = componentRepoDir.get().file(bean.relBasePath.get()).asFile
+      bean.alias.get() to listOf(base)
+    }
+    val vendors = vendorFiles.get().associate { it.alias.get() to verifiedVendorFile(it) }
 
-    return SourceIndexes(artifacts, vendors, projectPaths)
+    return SourceIndexes(artifacts, projectPaths, componentPaths, vendors)
+  }
+
+  private fun verifiedVendorFile(vendor: AliasedFileInput): File {
+    val file = vendor.file.get().asFile
+    if (!vendor.versionFromPom.get()) return file
+
+    val alias = vendor.alias.get()
+    val expectedSha256 = vendor.expectedSha256.orNull
+      ?: throw GradleException(
+        "Vendor input '$alias' takes its version from a pom and reached the staging with no checksum."
+      )
+    val foundSha256 = file.inputStream().use { DigestUtils.sha256Hex(it) }
+    if (foundSha256 != expectedSha256) {
+      throw GradleException(
+        "Vendor input '$alias' does not match the checksum ${vendor.sha256Origin.get()} states: " +
+          "file ${file.name}, expected $expectedSha256, found $foundSha256."
+      )
+    }
+    return file
   }
 
   private fun availableList(map: Map<String, *>): String =
@@ -291,31 +378,33 @@ abstract class AssembleStagingTask @Inject constructor(
                    "Available aliases: ${availableList(indexes.artifacts)}")
         listOf(file)
       }
+      is ProjectReference -> indexedPathFiles("project", reference.path, indexes.projectPaths)
+      is ComponentReference -> indexedPathFiles("component", reference.path, indexes.componentPaths)
       is VendorReference -> {
         val file = indexes.vendors[reference.alias]
           ?: throw GradleException("Unknown vendor alias '${reference.alias}'. " +
                    "Available aliases: ${availableList(indexes.vendors)}")
         listOf(file)
       }
-      is ProjectReference -> {
-        val files = indexes.projectPaths[reference.path]
-          ?: throw GradleException("Unknown project path '${reference.path}'. " +
-                   "Available project paths: ${availableList(indexes.projectPaths)}")
-        require(files.all { it.exists() }) {
-          "Project path '${reference.path}' not found (required for this step/scope)."
-        }
-        files
-      }
     }
   }
 
-  private fun normalizeAndValidatePath(path: String): Path {
-    val raw = path.trim().replace('\\', '/')
-    val normalized = raw.removePrefix("/").also {
-      require(!it.contains("..")) { "Destination 'into' must not contain '..': $path" }
+  private fun indexedPathFiles(kind: String, path: String, index: Map<String, List<File>>): List<File> {
+    val files = index[path]
+      ?: throw GradleException("Unknown $kind path '$path'. Available $kind paths: ${availableList(index)}")
+    require(files.all { it.exists() }) {
+      "${kind.replaceFirstChar(Char::uppercase)} path '$path' not found (required for this step/scope)."
     }
+    return files
+  }
 
-    return Paths.get(normalized.ifBlank { "." })
+  private fun relativeDestination(into: String): Path {
+    require(into in STAGING_ROOT || PATH_OF_PLAIN_NAMES.matches(into)) {
+      "Destination 'into' must be '/', '.' or './' for the root, or plain names separated by single '/', " +
+        "each of letters and digits joined by single '.', '_' or '-': " +
+        "'$into' in ${manifestFile.get().asFile.absolutePath}"
+    }
+    return Paths.get(into.removePrefix("/"))
   }
 
   private fun Manifest.Unpack.getFilters(): Pair<List<String>, List<String>> = filterPair(include, exclude)
@@ -490,8 +579,7 @@ abstract class AssembleStagingTask @Inject constructor(
     })
   }
 
-  private fun String.isDirectoryHint(): Boolean =
-    endsWith("/") || endsWith("\\") || this == "." || this == "./" || this == "/"
+  private fun String.isDirectoryHint(): Boolean = this in STAGING_ROOT || endsWith("/")
 
   private fun writeStagingFingerprint(stagingRoot: Path, outFile: Path) {
     val parentDir = outFile.parent

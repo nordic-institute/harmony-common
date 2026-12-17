@@ -5,7 +5,7 @@ import org.gradle.api.Task
 import org.gradle.api.tasks.Delete
 import org.gradle.api.tasks.TaskProvider
 import org.niis.harmony.buildlogic.internal.utils.BuildOutputPaths
-import org.niis.harmony.buildlogic.internal.utils.titleCase
+import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.ComponentConfig
 
 internal fun Project.registerCleanWorkflows(
@@ -17,86 +17,36 @@ internal fun Project.registerCleanWorkflows(
     delete(layout.buildDirectory)
   }
 
-  val cleanAll = tasks.register("cleanAll") {
+  val componentCleanTasks = components.map { registerComponentCleanTask(it) }
+
+  return tasks.register("cleanAll") {
     group = "cleanup"
-    description = "Runs all clean tasks: deletes build/, and output artifacts."
-    dependsOn(cleanRootBuild)
+    description = "Deletes the root build/ directory and every component's Maven target directories."
+    dependsOn(cleanRootBuild, componentCleanTasks)
   }
-
-  components.forEach { component ->
-    val perComponentCleanTasks = registerComponentCleanTasks(component)
-    cleanAll.configure { dependsOn(perComponentCleanTasks) }
-  }
-
-  return cleanAll
 }
 
-internal fun Project.registerComponentCleanTasks(
-  component: ComponentConfig
-): TaskProvider<Delete> {
-  val name = component.name.titleCase()
+private fun Project.registerComponentCleanTask(component: ComponentConfig): TaskProvider<Delete> {
+  val taskSuffix = component.name.toTaskName()
 
-  val cleanStagingDocker = tasks.register("cleanStaging${name}Docker", Delete::class.java) {
+  return tasks.register("clean$taskSuffix", Delete::class.java) {
     group = "cleanup"
-    description = "Deletes the Docker staging directory for '${component.name}'."
-    delete(BuildOutputPaths.dockerStagingDir(project, component.name))
-  }
+    description = "Deletes every build output of '${component.name}' under build/ for all versions " +
+      "and distros, its tasks' temporary directories and its Maven target directories."
 
-  val cleanStagingDeb = tasks.register("cleanStaging${name}DebAll", Delete::class.java) {
-    group = "cleanup"
-    description = "Deletes all Debian staging directories for '${component.name}'."
-    delete(BuildOutputPaths.debStagingDir(project, component.name))
-  }
+    delete(BuildOutputPaths.componentOutputRoots(project, component.name))
 
-  val cleanCompileMetadata = tasks.register("cleanCompileMetadata${name}", Delete::class.java) {
-    group = "cleanup"
-    description = "Deletes compile metadata for '${component.name}'."
-    delete(BuildOutputPaths.compileMarkerDir(project, component.name))
-  }
+    val taskTemporaryDirectories = listOf("compileJava$taskSuffix", "buildDocker$taskSuffix") +
+      component.deb.distros.get().map { distro -> "buildDeb$taskSuffix${distro.toTaskName()}" }
+    delete(taskTemporaryDirectories.map { layout.buildDirectory.dir("tmp/$it") })
 
-  val cleanDockerMetadata = tasks.register("cleanDockerMetadata${name}", Delete::class.java) {
-    group = "cleanup"
-    description = "Deletes Docker build metadata for '${component.name}'."
-    delete(BuildOutputPaths.dockerMarkerDir(project, component.name))
-  }
-
-  val cleanDebMetadata = tasks.register("cleanDebMetadata${name}", Delete::class.java) {
-    group = "cleanup"
-    description = "Deletes Debian build metadata for '${component.name}'."
-    delete(BuildOutputPaths.debMarkerDir(project, component.name))
-  }
-
-  val cleanDebArtifacts = tasks.register("cleanDebArtifacts${name}", Delete::class.java) {
-    group = "cleanup"
-    description = "Deletes all built .deb packages for '${component.name}'."
-    delete(BuildOutputPaths.debArtifactsRoot(project, component.name, component.version))
-  }
-
-  val cleanJavaTargets = tasks.register("cleanJavaTargets${name}", Delete::class.java) {
-    group = "cleanup"
-    description = "Deletes all 'target/' directories from the '${component.name}' Maven project."
-
-    val targetDirs = provider {
-      fileTree(component.compile.repoDir) { include("**/pom.xml") }
-        .files
-        .map { it.parentFile.resolve("target") }
-        .filter { it.isDirectory }
-    }
-
-    delete(targetDirs)
-  }
-
-  return tasks.register("clean${name}", Delete::class.java) {
-    group = "cleanup"
-    description = "Cleans all build outputs for component '${component.name}'."
-    dependsOn(
-      cleanStagingDocker,
-      cleanStagingDeb,
-      cleanCompileMetadata,
-      cleanDockerMetadata,
-      cleanDebMetadata,
-      cleanDebArtifacts,
-      cleanJavaTargets
+    delete(
+      providers.provider {
+        fileTree(component.compile.repoDir) {
+          include("**/pom.xml")
+          exclude(MAVEN_EXCLUDED_DIRECTORIES)
+        }.files.map { it.parentFile.resolve("target") }
+      }
     )
   }
 }

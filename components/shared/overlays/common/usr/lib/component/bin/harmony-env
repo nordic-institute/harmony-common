@@ -1,0 +1,999 @@
+#!/bin/bash
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -Eeuo pipefail
+fi
+
+LIBRARY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
+SHARE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../share" 2>/dev/null && pwd || true)"
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "${LIBRARY_DIR}/harmony-common" || {
+  if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; fi
+  return 1
+}
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-env-typed-helpers
+source "${LIBRARY_DIR}/harmony-env-typed-helpers" || {
+  if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; fi
+  return 1
+}
+
+readonly LIBRARY_DIR
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap common::report_errexit ERR
+fi
+
+readonly COMMON_STAGE="harmony-env"
+
+reserved_names=()
+
+COMPONENT=""
+derived_decls=()
+
+compat_translated=()
+compat_removed=()
+compat_refused=()
+
+declare -A emit_buffer=()
+
+declare -A env_class=()
+declare -A env_origin=()
+env_emit_class=""
+env_emit_origin=""
+
+declare -A ini_vars=()
+declare -A ini_computes=()
+declare -A ini_legacy=()
+declare -A legacy_names=()
+declare -A catalog_names=()
+declare -A var_position=()
+
+var_order=()
+compute_order=()
+legacy_order=()
+
+validate_component() {
+  [[ -n "${COMPONENT}" ]] || common::die "Missing required --component flag"
+  [[ "${COMPONENT}" == ap || "${COMPONENT}" == smp ]] \
+    || common::die "Invalid component: ${COMPONENT} (expected ap or smp)"
+}
+
+parse_resolve_args() {
+  local names=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --component) COMPONENT="$2"; shift 2 ;;
+      --derived)
+        IFS=',' read -ra names <<< "$2"
+        derived_decls+=("${names[@]}")
+        shift 2
+        ;;
+      *) common::die "resolve: unknown option: $1" ;;
+    esac
+  done
+  validate_component
+  readonly SHARE_DIR COMPONENT
+}
+
+collect_reserved_names() {
+  local var
+  reserved_names=()
+  for var in "${var_order[@]}"; do
+    if [[ "${ini_vars["${var}:reserved"]:-}" == "true" ]]; then
+      reserved_names+=("${var}")
+    fi
+  done
+}
+
+is_reserved_name() {
+  local candidate="$1" name
+  for name in ${reserved_names[@]+"${reserved_names[@]}"}; do
+    if [[ "${candidate}" == "${name}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+env::emit() {
+  local target="$1" value="$2"
+  export "${target}=${value}"
+  emit_buffer["${target}"]="${value}"
+  if [[ -n "${env_emit_class}" && -z "${env_class[${target}]+set}" ]]; then
+    env_class["${target}"]="${env_emit_class}"
+    env_origin["${target}"]="${env_emit_origin}"
+  fi
+}
+
+env::emit_superseding() {
+  local key="$1" value="$2"
+  unset "env_class[${key}]" "env_origin[${key}]"
+  env::emit "${key}" "${value}"
+}
+
+flush_emissions() {
+  local target
+  for target in "${!emit_buffer[@]}"; do
+    printf '%s=%s\0' "${target}" "${emit_buffer[${target}]}"
+  done
+}
+
+read_ini_file() {
+  local file="$1"
+  [[ -f "${file}" ]] || common::die "Catalog file not found: ${file}"
+
+  local line section="" kind="" k v
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+
+    if [[ "${line}" =~ ^\[(.+)\]$ ]]; then
+      section="${BASH_REMATCH[1]}"
+      case "${section}" in
+        compute:*)    kind="compute"; compute_order+=("${section#compute:}") ;;
+        legacy:*)
+          kind="legacy"
+          section="${section#legacy:}"
+          [[ -z "${legacy_names[${section}]+set}" ]] || common::die "Duplicate legacy entry [legacy:${section}] in ${file}"
+          legacy_names["${section}"]=1
+          legacy_order+=("${section}")
+          ;;
+        HARMONY_*)
+          kind="var"
+          if [[ -z "${catalog_names[${section}]+set}" ]]; then
+            var_position["${section}"]="${#var_order[@]}"
+            var_order+=("${section}")
+            catalog_names["${section}"]=1
+          fi
+          ;;
+        *)            common::die "Unknown section kind: [${section}] in ${file}" ;;
+      esac
+      continue
+    fi
+
+    [[ "${line}" == *=* ]] || common::die "Malformed catalog line (no '=') in ${file}: ${line}"
+    k="${line%%=*}"; k="${k%"${k##*[![:space:]]}"}"
+    v="${line#*=}";  v="${v#"${v%%[![:space:]]*}"}"
+
+    case "${kind}" in
+      compute) ini_computes["${section#compute:}:${k}"]="${v}" ;;
+      var)     ini_vars["${section}:${k}"]="${v}" ;;
+      legacy)  ini_legacy["${section}:${k}"]="${v}" ;;
+      *)       common::die "Field outside any section in ${file}: ${line}" ;;
+    esac
+  done < "${file}"
+}
+
+discard_reserved_inputs() {
+  local name
+  for name in ${reserved_names[@]+"${reserved_names[@]}"}; do
+    unset "${name}"
+  done
+}
+
+snapshot_input_environment() {
+  local -A declared=()
+  local name bare
+  for name in ${derived_decls[@]+"${derived_decls[@]}"}; do
+    declared["${name}"]=1
+  done
+
+  local names=() unknown=()
+  names=("${!HARMONY_@}")
+  for name in ${names[@]+"${names[@]}"}; do
+    if [[ -n "${declared[${name}]:-}" ]]; then
+      env_class["${name}"]="derived"
+      env_origin["${name}"]="wrapper"
+    else
+      bare="${name}"
+      [[ "${bare}" == *_FILE && -z "${catalog_names[${bare}]+set}" ]] && bare="${bare%_FILE}"
+      if [[ -z "${catalog_names[${bare}]+set}" && -z "${legacy_names[${name}]+set}" \
+         && -z "${legacy_names[${bare}]+set}" ]] && ! is_reserved_name "${name}"; then
+        unknown+=("${name}")
+        continue
+      fi
+      env_class["${name}"]="operator"
+      env_origin["${name}"]="env"
+    fi
+  done
+  if (( ${#unknown[@]} > 0 )); then
+    common::die "Unknown HARMONY_ variable(s) for this component: ${unknown[*]}. Check the spelling against the catalog, or unset them."
+  fi
+}
+
+warn_if_world_readable() {
+  local file="$1" label="$2" perms
+  perms="$(stat -c '%a' "${file}" 2>/dev/null || true)"
+  if [[ -n "${perms}" ]] && (( (10#${perms}) % 100 != 0 )); then
+    common::log WARN "${label} has permissions ${perms}. Group/others can read. Consider: chmod 600"
+  fi
+}
+
+discard_derived_surface() {
+  local operator_surface="$1" derived_surface="$2"
+  common::log INFO "${operator_surface} is set by the operator: the platform's ${derived_surface} is discarded."
+  unset "env_class[${derived_surface}]" "env_origin[${derived_surface}]"
+  unset "emit_buffer[${derived_surface}]"
+  unset "${derived_surface}"
+}
+
+load_file_companions() {
+  env_emit_class="operator"
+
+  local names=()
+  names=("${!HARMONY_@}")
+
+  local file_var bare_var catalog_name path
+  for file_var in ${names[@]+"${names[@]}"}; do
+    [[ "${file_var}" == HARMONY_*_FILE ]] || continue
+    path="${!file_var:-}"
+    [[ -n "${path}" ]] || continue
+
+    bare_var="${file_var%_FILE}"
+    catalog_name="${bare_var}"
+
+    if [[ -z "${catalog_names[${catalog_name}]+set}" ]]; then
+      common::log WARN "${file_var}: skipping, '${catalog_name}' is not a recognised HARMONY_* variable"
+      continue
+    fi
+    if [[ "${ini_vars["${catalog_name}:type"]:-}" != secret ]]; then
+      common::die "${file_var}: the _FILE companion is reserved for secret-typed variables, and ${catalog_name} is not one. Set ${bare_var} directly."
+    fi
+    if [[ -n "${!bare_var+set}" ]]; then
+      if [[ "${env_class[${file_var}]:-operator}" == derived && "${env_class[${bare_var}]:-operator}" != derived ]]; then
+        discard_derived_surface "${bare_var}" "${file_var}"
+        continue
+      fi
+      common::die "Conflicting sources for ${bare_var}: bare variable and ${file_var} are both set. Set at most one."
+    fi
+
+    [[ "${path}" == /* ]] \
+      || common::die "${file_var} must be an absolute path: '${path}'."
+    [[ -r "${path}" ]] \
+      || common::die "${file_var} target not readable: '${path}'."
+
+    if [[ "${env_class[${file_var}]:-operator}" != derived ]]; then
+      warn_if_world_readable "${path}" "${file_var}: file '${path}'"
+    fi
+
+    env_emit_origin="${env_origin[${file_var}]:-env}"
+    env::emit "${file_var}" "${path}"
+  done
+}
+
+apply_legacy_compat() {
+  (( ${#legacy_names[@]} > 0 )) || return 0
+
+  env_emit_class="legacy"
+
+  compat_translated=()
+  compat_removed=()
+  compat_refused=()
+
+  # shellcheck disable=SC2034 # compat_entry reads and writes this map through its name
+  local -A legacy_filled_by=()
+
+  local old_names=() old_name
+  # shellcheck disable=SC2312 # NUL delimited stream, a capture variable cannot carry it, printf and sort act on internal names only
+  readarray -t -d '' old_names < <(printf '%s\0' "${!legacy_names[@]}" | LC_ALL=C sort -z)
+  for old_name in "${old_names[@]}"; do
+    compat_entry "${old_name}" legacy_filled_by
+  done
+  emit_compat_summary
+}
+
+compat_entry() {
+  local ref_env_compat_entry_old_name="$1"
+  local -n ref_env_compat_entry_legacy_filled_by="$2"
+  [[ -n "${!ref_env_compat_entry_old_name:-}" ]] || return 0
+
+  local ref_env_compat_entry_action ref_env_compat_entry_new_name
+  ref_env_compat_entry_action="${ini_legacy["${ref_env_compat_entry_old_name}:action"]:-}"
+  ref_env_compat_entry_new_name="${ini_legacy["${ref_env_compat_entry_old_name}:target"]:-}"
+
+  case "${ref_env_compat_entry_action}" in
+    removed)
+      compat_removed+=("${ref_env_compat_entry_old_name}")
+      return 0
+      ;;
+    refuse)
+      compat_refused+=("${ref_env_compat_entry_old_name}|${ref_env_compat_entry_new_name}|changed-semantics|")
+      return 0
+      ;;
+    rename)
+      if [[ -n "${ref_env_compat_entry_legacy_filled_by[${ref_env_compat_entry_new_name}]:-}" ]]; then
+        local ref_env_compat_entry_first_alias="${ref_env_compat_entry_legacy_filled_by[${ref_env_compat_entry_new_name}]}"
+        if [[ "${!ref_env_compat_entry_old_name}" == "${!ref_env_compat_entry_new_name}" ]]; then
+          compat_translated+=("${ref_env_compat_entry_old_name}|${ref_env_compat_entry_new_name}|duplicate-alias ${ref_env_compat_entry_first_alias}")
+        else
+          compat_refused+=("${ref_env_compat_entry_old_name}|${ref_env_compat_entry_new_name}|alias-conflict|${ref_env_compat_entry_first_alias}")
+        fi
+      elif [[ -n "${!ref_env_compat_entry_new_name+set}" ]]; then
+        compat_translated+=("${ref_env_compat_entry_old_name}|${ref_env_compat_entry_new_name}|collision")
+      else
+        env_emit_origin="${ref_env_compat_entry_old_name}"
+        env::emit "${ref_env_compat_entry_new_name}" "${!ref_env_compat_entry_old_name}"
+        ref_env_compat_entry_legacy_filled_by["${ref_env_compat_entry_new_name}"]="${ref_env_compat_entry_old_name}"
+        compat_translated+=("${ref_env_compat_entry_old_name}|${ref_env_compat_entry_new_name}|auto")
+      fi
+      ;;
+    *)
+      common::die "Unknown legacy action for ${ref_env_compat_entry_old_name}: '${ref_env_compat_entry_action}' (expected rename|refuse|removed)"
+      ;;
+  esac
+}
+
+emit_compat_summary() {
+  local n_translated=${#compat_translated[@]}
+  local n_removed=${#compat_removed[@]}
+  local n_refused=${#compat_refused[@]}
+
+  (( n_translated + n_removed + n_refused > 0 )) || return 0
+
+  local entry old new flags reason first_alias
+  if (( n_translated > 0 )); then
+    for entry in "${compat_translated[@]}"; do
+      IFS='|' read -r old new flags <<< "${entry}"
+      case "${flags}" in
+        auto)
+          common::log WARN "Deprecated: ${old} has been renamed to ${new}. Auto-translated."
+          ;;
+        collision)
+          common::log WARN "Deprecated: ${old} and ${new} are both set. Using ${new}. Remove ${old} to silence."
+          ;;
+        duplicate-alias\ *)
+          common::log WARN "Deprecated: ${old} and ${flags#duplicate-alias } both rename to ${new} and carry the same value. Set ${new} directly and remove both."
+          ;;
+        *) common::die "Unknown translation flag '${flags}' recorded for ${old}." ;;
+      esac
+    done
+  fi
+
+  if (( n_removed > 0 )); then
+    for old in "${compat_removed[@]}"; do
+      common::log WARN "Deprecated: ${old} has been removed (no replacement)."
+    done
+  fi
+
+  if (( n_refused > 0 )); then
+    for entry in "${compat_refused[@]}"; do
+      IFS='|' read -r old new reason first_alias <<< "${entry}"
+      case "${reason}" in
+        alias-conflict)
+          common::log ERROR "Refused: ${old} and ${first_alias} both rename to ${new} but carry different values. Set ${new} directly and remove both."
+          ;;
+        changed-semantics)
+          common::log ERROR "Refused: ${old} cannot be auto-translated (semantics changed). Investigate ${new}."
+          ;;
+        *) common::die "Unknown refusal reason '${reason}' recorded for ${old}." ;;
+      esac
+    done
+  fi
+
+  emit_deprecation_remediation
+
+  if (( n_refused > 0 )); then
+    common::die "Refusing to start: ${n_refused} deprecated variable(s) require manual migration (see above)"
+  fi
+}
+
+emit_deprecation_remediation() {
+  common::log WARN ""
+  common::log WARN "To resolve the deprecations listed above:"
+  common::log WARN "  - Remove the deprecated variable(s) and add the replacement(s) if any."
+  common::log WARN "  - Apply the change per your platform: recreate your container,"
+  common::log WARN "    or edit your systemd override and restart the service."
+}
+
+# shellcheck disable=SC2016 # the literal '${' patterns match interpolation syntax, no expansion wanted
+expand_default() {
+  local ref_env_expand_default_var="$1" ref_env_expand_default_template="$2"
+  local -n ref_env_expand_default_result="$3"
+  local ref_env_expand_default_out="" ref_env_expand_default_rest="${ref_env_expand_default_template}" ref_env_expand_default_ref
+
+  while [[ "${ref_env_expand_default_rest}" == *'${'* ]]; do
+    ref_env_expand_default_out+="${ref_env_expand_default_rest%%\$\{*}"
+    ref_env_expand_default_rest="${ref_env_expand_default_rest#*\$\{}"
+    if [[ "${ref_env_expand_default_rest}" =~ ^(HARMONY_[A-Z0-9_]+)\}(.*)$ ]]; then
+      ref_env_expand_default_ref="${BASH_REMATCH[1]}"
+      ref_env_expand_default_rest="${BASH_REMATCH[2]}"
+      [[ -n "${catalog_names[${ref_env_expand_default_ref}]+set}" ]] \
+        || common::die "${ref_env_expand_default_var}: default references unknown variable ${ref_env_expand_default_ref}"
+      (( var_position[${ref_env_expand_default_ref}] < var_position[${ref_env_expand_default_var}] )) \
+        || common::die "${ref_env_expand_default_var}: default references ${ref_env_expand_default_ref}, which is declared later. Catalog blocks are authored in resolution order."
+      if [[ -z "${!ref_env_expand_default_ref+set}" ]]; then
+        return 1
+      fi
+      ref_env_expand_default_out+="${!ref_env_expand_default_ref}"
+    else
+      ref_env_expand_default_out+='${'
+    fi
+  done
+
+  # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
+  ref_env_expand_default_result="${ref_env_expand_default_out}${ref_env_expand_default_rest}"
+}
+
+normalize_typed() {
+  local var="$1" type="$2"
+  local value="${!var:-}"
+  [[ -n "${!var+set}" ]] || return 0
+
+  case "${type}" in
+    bool)
+      [[ -n "${value}" ]] || return 0
+      local norm
+      if ! norm="$(common::normalize_boolean "${value}")"; then
+        common::die "Invalid boolean value for ${var}: '${value}' (expected true|yes|on|1 or false|no|off|0, case-insensitive)"
+      fi
+      [[ "${norm}" == "${value}" ]] || env::emit "${var}" "${norm}"
+      ;;
+    bytesize)
+      [[ -n "${value}" ]] || return 0
+      local norm
+      norm="$(typed_helpers::normalize_byte_size "${value}" "${var}")" || return 1
+      [[ "${norm}" == "${value}" ]] || env::emit "${var}" "${norm}"
+      ;;
+    enum)
+      [[ -n "${value}" ]] || return 0
+      # No implicit fold: a block without enum.case keeps the exact case
+      # (some upstream consumers are case-sensitive, e.g. JWS algorithms).
+      local case_dir="${ini_vars["${var}:enum.case"]:-}"
+      local norm="${value}"
+      if [[ -n "${case_dir}" ]]; then
+        norm="$(typed_helpers::normalize_enum_case "${value}" "${case_dir}")" || return 1
+      fi
+      validate_enum_membership "${var}" "${norm}"
+      [[ "${norm}" == "${value}" ]] || env::emit "${var}" "${norm}"
+      ;;
+    list)
+      [[ -n "${value}" ]] || return 0
+      local lcase="${ini_vars["${var}:list.case"]:-}"
+      local norm="${value}"
+      if [[ -n "${lcase}" ]]; then
+        norm="$(typed_helpers::normalize_enum_case "${norm}" "${lcase}")" || return 1
+      fi
+      [[ "${norm}" == "${value}" ]] || env::emit "${var}" "${norm}"
+      ;;
+    path)
+      [[ -n "${value}" ]] || return 0
+      local norm; norm="$(typed_helpers::normalize_path "${value}")"
+      [[ "${norm}" == "${value}" ]] || env::emit "${var}" "${norm}"
+      ;;
+    secret)
+      :
+      ;;
+    integer)
+      [[ -n "${value}" ]] || return 0
+      [[ "${value}" =~ ^[0-9]+$ ]] \
+        || common::die "Invalid ${var}: '${value}' (expected a non-negative integer)."
+      ;;
+    duration)
+      local unit="${ini_vars["${var}:duration.unit"]:-}"
+      local magnitude quantity_unit norm
+      case "${unit}" in
+        ms|s|m|h|d) ;;
+        *) common::die "${var}: missing or invalid duration destination unit." ;;
+      esac
+      [[ -n "${value}" ]] || return 0
+      [[ -z "${ini_vars["${var}:duration.special"]:-}" \
+        || "${value}" != "${ini_vars["${var}:duration.special"]}" ]] || return 0
+      norm="${value#"${value%%[![:space:]]*}"}"
+      norm="${norm%"${norm##*[![:space:]]}"}"
+      [[ "${norm}" =~ ^([0-9]+)\ ?(ms|s|m|h|d)$ ]] \
+        || common::die "Invalid ${var}: '${value}' (expected digits then one of ms, s, m, h, d, for example 30s)."
+      magnitude="${BASH_REMATCH[1]}"
+      quantity_unit="${BASH_REMATCH[2]}"
+      magnitude="${magnitude#"${magnitude%%[!0]*}"}"
+      magnitude="${magnitude:-0}"
+      # shellcheck disable=SC2071 # compare decimal text before any signed arithmetic
+      if (( ${#magnitude} > 19 )) || \
+         { (( ${#magnitude} == 19 )) && [[ "${magnitude}" > 9223372036854775807 ]]; }; then
+        common::die "Invalid ${var}: '${value}' exceeds the supported duration magnitude."
+      fi
+      norm="${magnitude}${quantity_unit}"
+      if ! (common::duration_in "${unit}" "${norm}" >/dev/null 2>&1); then
+        common::die "Invalid ${var}: '${value}' is not a whole number of ${unit}, the unit its consumer takes."
+      fi
+      [[ "${norm}" == "${value}" ]] || env::emit "${var}" "${norm}"
+      ;;
+    string|"")
+      :
+      ;;
+    *)
+      common::die "${var}: unknown type '${type}'"
+      ;;
+  esac
+}
+
+validate_enum_membership() {
+  local var="$1" value="$2"
+  local allowed="${ini_vars["${var}:enum.values"]:-}"
+  [[ -n "${allowed}" ]] || return 0
+
+  local toks=() tok
+  read -ra toks <<< "${allowed}"
+  for tok in "${toks[@]}"; do
+    [[ "${tok}" == "${value}" ]] && return 0
+  done
+  common::die "Invalid ${var}: '${value}' (expected one of: ${allowed// /, })"
+}
+
+resolve_variable_blocks() {
+  env_emit_class="default"
+  env_emit_origin=""
+
+  local var type expanded
+  for var in "${var_order[@]}"; do
+    if [[ -z "${!var+set}" && -n "${ini_vars["${var}:default"]+set}" ]]; then
+      if expand_default "${var}" "${ini_vars["${var}:default"]}" expanded; then
+        env::emit "${var}" "${expanded}"
+      fi
+    fi
+
+    type="${ini_vars["${var}:type"]:-}"
+    normalize_typed "${var}" "${type}"
+  done
+}
+
+run_computes() {
+  env_emit_class="derived"
+
+  local compute_name fn when guard_var guard_val sourced_shared=0 sourced_comp=0
+  for compute_name in "${compute_order[@]}"; do
+    when="${ini_computes["${compute_name}:when"]:-}"
+    if [[ -n "${when}" ]]; then
+      guard_var="${when%%=*}"
+      guard_val="${when#*=}"
+      [[ "${!guard_var:-}" == "${guard_val}" ]] || continue
+    fi
+
+    fn="${ini_computes["${compute_name}:fn"]:-}"
+    [[ -n "${fn}" ]] || common::die "compute:${compute_name}: missing fn"
+
+    env_emit_origin="${compute_name}"
+
+    if (( ! sourced_shared )); then
+      # shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
+      source "${LIBRARY_DIR}/harmony-env-computes-shared" || return 1
+      sourced_shared=1
+    fi
+    if (( ! sourced_comp )) && [[ -f "${LIBRARY_DIR}/harmony-env-computes-${COMPONENT}" ]]; then
+      # shellcheck source=/dev/null # component-varying target, one directive cannot follow both
+      source "${LIBRARY_DIR}/harmony-env-computes-${COMPONENT}" || return 1
+      sourced_comp=1
+    fi
+
+    "${fn}"
+  done
+}
+
+# shellcheck disable=SC2071 # decimal text comparisons are intentional and avoid signed overflow
+compare_quantities() {
+  local left="$1" right="$2" type="$3" left_unit=ms right_unit=ms
+  local left_factor=1 right_factor=1 ratio limit
+  local LC_ALL=C
+  if [[ "${type}" == duration ]]; then
+    [[ "${left}" =~ ^([0-9]+)(ms|s|m|h|d)$ ]] || common::die "Invalid duration bound comparison."
+    left="${BASH_REMATCH[1]}"
+    left_unit="${BASH_REMATCH[2]}"
+    [[ "${right}" =~ ^([0-9]+)(ms|s|m|h|d)$ ]] || common::die "Invalid duration bound '${right}'."
+    right="${BASH_REMATCH[1]}"
+    right_unit="${BASH_REMATCH[2]}"
+    left_factor="$(common::duration_in ms "1${left_unit}")" || return 1
+    right_factor="$(common::duration_in ms "1${right_unit}")" || return 1
+  elif [[ "${type}" == bytesize ]]; then
+    right="$(typed_helpers::normalize_byte_size "${right}" 'catalog bound')" || return 1
+  fi
+  [[ "${left}" =~ ^[0-9]+$ && "${right}" =~ ^[0-9]+$ ]] \
+    || common::die "Invalid numeric bound comparison."
+  left="${left#"${left%%[!0]*}"}"
+  right="${right#"${right%%[!0]*}"}"
+  left="${left:-0}"
+  right="${right:-0}"
+  if (( left_factor > right_factor )); then
+    ratio=$(( left_factor / right_factor ))
+    limit=$(( 9223372036854775807 / ratio ))
+    if (( ${#left} > ${#limit} )) || \
+       { (( ${#left} == ${#limit} )) && [[ "${left}" > "${limit}" ]]; }; then
+      printf '1'
+      return 0
+    fi
+    left=$(( 10#${left} * ratio ))
+  elif (( right_factor > left_factor )); then
+    ratio=$(( right_factor / left_factor ))
+    limit=$(( 9223372036854775807 / ratio ))
+    if (( ${#right} > ${#limit} )) || \
+       { (( ${#right} == ${#limit} )) && [[ "${right}" > "${limit}" ]]; }; then
+      printf '%s' -1
+      return 0
+    fi
+    right=$(( 10#${right} * ratio ))
+  fi
+  if [[ "${left}" == "${right}" ]]; then
+    printf '0'
+  elif (( ${#left} > ${#right} )) || \
+       { (( ${#left} == ${#right} )) && [[ "${left}" > "${right}" ]]; }; then
+    printf '1'
+  else
+    printf '%s' -1
+  fi
+}
+
+run_validate() {
+  local var predicates pred cond_var cond_val regex companion path bound comparison
+  local preds=() i
+  for var in "${var_order[@]}"; do
+    predicates="${ini_vars["${var}:validate"]:-}"
+    [[ -n "${predicates}" ]] || continue
+    read -ra preds <<< "${predicates}"
+    i=0
+    while (( i < ${#preds[@]} )); do
+      pred="${preds[${i}]}"
+      case "${pred}" in
+        required-when)
+          cond_var="${preds[$((i + 1))]}"; cond_val="${preds[$((i + 2))]}"; (( i += 3 ))
+          if [[ "${!cond_var:-}" == "${cond_val}" && -z "${!var:-}" ]]; then
+            common::die "${cond_var}=${cond_val} requires ${var} to be set."
+          fi
+          ;;
+        required)
+          (( i += 1 ))
+          [[ -n "${!var:-}" ]] || common::die "${var} is required."
+          ;;
+        nonempty-if-set)
+          (( i += 1 ))
+          if [[ -n "${!var+set}" && -z "${!var}" ]]; then
+            common::die "${var} is set but empty. Unset it to use the default, or provide a value."
+          fi
+          companion="${var}_FILE"
+          if [[ -z "${!var+set}" && -n "${!companion:-}" && "${ini_vars["${var}:type"]:-}" == secret ]]; then
+            path="${!companion}"
+            # shellcheck disable=SC2034 # by-name output target, only the status is read
+            local content
+            common::password_file_content "${path}" content \
+              || common::die "${var}_FILE names a file holding no secret (${path}). Provide the secret in the file, or unset ${var}_FILE to let the platform settle it."
+          fi
+          ;;
+        min|max)
+          bound="${preds[$((i + 1))]}"
+          (( i += 2 ))
+          [[ -n "${!var:-}" ]] || continue
+          [[ -z "${ini_vars["${var}:duration.special"]:-}" \
+            || "${!var}" != "${ini_vars["${var}:duration.special"]}" ]] || continue
+          comparison="$(compare_quantities "${!var}" "${bound}" "${ini_vars["${var}:type"]:-}")" || return 1
+          if [[ "${pred}" == max && "${comparison}" == 1 ]]; then
+            common::die "${var}=${!var} is above the maximum ${bound}."
+          elif [[ "${pred}" == min && "${comparison}" == -1 ]]; then
+            common::die "${var}=${!var} is below the minimum ${bound}."
+          fi
+          ;;
+        pattern)
+          regex="${preds[$((i + 1))]}"; (( i += 2 ))
+          if [[ -n "${!var:-}" && ! "${!var}" =~ ${regex} ]]; then
+            common::die "Invalid ${var}: '${!var}' (must match ${regex})"
+          fi
+          ;;
+        *)
+          common::die "${var}: unknown validate predicate '${pred}'"
+          ;;
+      esac
+    done
+  done
+}
+
+refuse_carrier_collisions() {
+  local -a row_keys=()
+  local -A key_of_carrier=()
+  local var key carrier
+  for var in "${var_order[@]}"; do
+    [[ -n "${ini_vars["${var}:translate"]+set}" ]] || continue
+    common::translate_row_property_keys "${ini_vars["${var}:translate"]}" row_keys
+    for key in ${row_keys[@]+"${row_keys[@]}"}; do
+      common::property_environment_slot "${key}" carrier
+      if [[ -n "${key_of_carrier[${carrier}]+set}" && "${key_of_carrier[${carrier}]}" != "${key}" ]]; then
+        common::die "Refusing to start: the catalog keys ${key_of_carrier[${carrier}]} and ${key} share the environment carrier ${carrier}."
+      fi
+      key_of_carrier["${carrier}"]="${key}"
+    done
+  done
+}
+
+env_input_requires_catalog_name() {
+  local var="$1" policy ref
+  policy="${ini_vars["${var}:env-input"]:-}"
+  case "${policy}" in
+    "")           return 1 ;;
+    catalog-name) return 0 ;;
+    "catalog-name-if-nonempty "*)
+      ref="${policy#catalog-name-if-nonempty }"
+      [[ -n "${catalog_names[${ref}]+set}" ]] \
+        || common::die "${var}: env-input policy references unknown variable ${ref}"
+      [[ -n "${!ref:-}" ]]
+      ;;
+    *) common::die "${var}: unknown env-input policy '${policy}'" ;;
+  esac
+}
+
+# env -0 because the dotted spelling is passed to children without being a
+# bash variable, neither compgen -e nor ${!d@} lists it, System.getenv() does.
+declare -A native_feed=()
+refuse_native_conflicts() {
+  local -a row_keys=()
+  local -A present=()
+  local record
+  while IFS= read -r -d '' record; do
+    present["${record%%=*}"]=1
+  done < <(env -0 || true)
+  (( ${#present[@]} > 0 )) || return 0
+
+  local var key name candidate declared carrier
+  local -a candidates=()
+  for var in "${var_order[@]}"; do
+    [[ -n "${ini_vars["${var}:translate"]+set}" ]] || continue
+    common::translate_row_property_keys "${ini_vars["${var}:translate"]}" row_keys
+    for key in ${row_keys[@]+"${row_keys[@]}"}; do
+      common::property_environment_slot "${key}" carrier
+      candidates=("${key}" "${key//[.-]/_}" "${carrier}")
+      name=""
+      for candidate in "${candidates[@]}"; do
+        [[ -n "${present[${candidate}]+set}" ]] || continue
+        if [[ -n "${legacy_names[${candidate}]+set}" \
+              && "${ini_legacy["${candidate}:action"]:-}" == rename \
+              && "${ini_legacy["${candidate}:target"]:-}" == "${var}" ]]; then
+          continue
+        fi
+        name="${candidate}"
+        break
+      done
+      [[ -n "${name}" ]] || continue
+      declared=0
+      case "${env_class[${var}]:-}" in
+        operator|legacy) declared=1 ;;
+        *) [[ "${env_class[${var}_FILE]:-}" == operator ]] && declared=1 ;;
+      esac
+      if (( declared )); then
+        common::die "Refusing to start: ${var} and ${name} both declare ${key}: set one of them."
+      fi
+      if env_input_requires_catalog_name "${var}"; then
+        common::die "Refusing to start: ${name} declares ${key}, which the deployment prepares from ${var}: set ${var} instead."
+      fi
+      native_feed["${key}"]="${name}"
+      common::log INFO "${name} declares ${key} natively: ${var}'s value is not published for it."
+    done
+  done
+}
+
+declare -A fed=()
+apply_translations() {
+  local -a row_keys=()
+  env_emit_class=""
+  env_emit_origin=""
+
+  local var row kind value out key carrier pair sep upsep unit companion
+  local -a tokens=()
+  for var in "${var_order[@]}"; do
+    row="${ini_vars["${var}:translate"]:-}"
+    [[ -n "${row}" ]] || continue
+    common::translate_row_property_keys "${row}" row_keys
+    if [[ -z "${!var+set}" ]]; then
+      companion="${var}_FILE"
+      if [[ -n "${!companion:-}" && "${ini_vars["${var}:type"]:-}" == secret ]]; then
+        for key in ${row_keys[@]+"${row_keys[@]}"}; do
+          [[ -z "${native_feed[${key}]+set}" ]] && fed["${key}"]="${companion}"
+        done
+      fi
+      continue
+    fi
+    value="${!var}"
+    read -ra tokens <<< "${row}"
+    kind="${tokens[0]}"
+    case "${kind}" in
+      Direct|Reencode)
+        (( ${#tokens[@]} == 2 )) || common::die "${var}: malformed translate row '${row}'"
+        ;;
+      Inverted|Duration)
+        (( ${#tokens[@]} == 2 )) || common::die "${var}: malformed translate row '${row}'"
+        [[ -n "${value}" ]] || continue
+        ;;
+      Prefixed|MappedValue)
+        (( ${#tokens[@]} >= 3 )) || common::die "${var}: malformed translate row '${row}'"
+        [[ -n "${value}" ]] || continue
+        ;;
+      MultiTarget)
+        (( ${#tokens[@]} >= 2 )) || common::die "${var}: malformed translate row '${row}'"
+        ;;
+      *)
+        common::die "${var}: unknown translate kind '${kind}'"
+        ;;
+    esac
+
+    case "${kind}" in
+      Direct|MultiTarget)
+        out="${value}"
+        ;;
+      Inverted)
+        if ! out="$(common::normalize_boolean "${value}")"; then
+          common::die "${var}: Inverted requires a true/false value, got '${value}'."
+        fi
+        if [[ "${out}" == true ]]; then out=false; else out=true; fi
+        ;;
+      Prefixed)
+        out="${tokens[1]}${value}"
+        ;;
+      Duration)
+        unit="${ini_vars["${var}:duration.unit"]:-}"
+        [[ -n "${unit}" ]] || common::die "${var}: the Duration translate row needs the catalog field 'duration.unit'."
+        out="$(common::duration_in "${unit}" "${value}")" \
+          || common::die "Invalid ${var}: '${value}' is not a whole number of ${unit}, the unit its consumer takes."
+        ;;
+      MappedValue)
+        out=""
+        local matched=0 admitted=""
+        for pair in "${tokens[@]:1:${#tokens[@]}-2}"; do
+          [[ "${pair}" == *:* ]] || common::die "${var}: malformed MappedValue pair '${pair}'"
+          admitted="${admitted:+${admitted}, }${pair%%:*}"
+          if [[ "${pair%%:*}" == "${value}" ]]; then
+            out="${pair#*:}"
+            matched=1
+          fi
+        done
+        (( matched )) || common::die "${var}: MappedValue has no mapping for '${value}' (expected one of: ${admitted})."
+        ;;
+      Reencode)
+        sep="${ini_vars["${var}:list.sep"]:-}"
+        upsep="${ini_vars["${var}:list.upstreamsep"]:-}"
+        [[ -n "${sep}" && -n "${upsep}" ]] \
+          || common::die "${var}: the Reencode translate row needs the catalog fields 'list.sep' and 'list.upstreamsep'."
+        out="${value//"${sep}"/"${upsep}"}"
+        ;;
+      *) ;;
+    esac
+
+    for key in "${row_keys[@]}"; do
+      [[ -z "${native_feed[${key}]+set}" ]] || continue
+      common::property_environment_slot "${key}" carrier
+      env::emit "${carrier}" "${out}"
+      fed["${key}"]="${var}"
+    done
+  done
+}
+
+emit_class_indexes() {
+  local operator=() derived=() legacy=() default=() native=()
+  local names=() keys=() name key
+  local -A fed_keys_of=()
+  if (( ${#fed[@]} > 0 )); then
+    # shellcheck disable=SC2312 # NUL delimited stream, a capture variable cannot carry it, printf and sort act on internal names only
+    readarray -t -d '' keys < <(printf '%s\0' "${!fed[@]}" | LC_ALL=C sort -z)
+  fi
+  for key in ${keys[@]+"${keys[@]}"}; do
+    name="${fed[${key}]}"
+    fed_keys_of["${name}"]="${fed_keys_of[${name}]:+${fed_keys_of[${name}]} }${key}"
+  done
+
+  # shellcheck disable=SC2312 # NUL delimited stream, a capture variable cannot carry it, printf and sort act on internal names only
+  readarray -t -d '' names < <(printf '%s\0' "${!env_class[@]}" | LC_ALL=C sort -z)
+  for name in ${names[@]+"${names[@]}"}; do
+    [[ "${name}" == HARMONY_* ]] || continue
+    read -ra keys <<< "${fed_keys_of[${name}]:-}"
+    case "${env_class[${name}]}" in
+      operator)
+        if (( ${#keys[@]} )); then
+          for key in "${keys[@]}"; do operator+=("${name}:${key}"); done
+        else
+          operator+=("${name}")
+        fi
+        ;;
+      derived)
+        if (( ${#keys[@]} )); then
+          for key in "${keys[@]}"; do derived+=("${name}:${key}"); done
+        else
+          derived+=("${name}")
+        fi
+        ;;
+      legacy)
+        if (( ${#keys[@]} )); then
+          for key in "${keys[@]}"; do legacy+=("${env_origin[${name}]}:${name}:${key}"); done
+        else
+          legacy+=("${env_origin[${name}]}:${name}")
+        fi
+        ;;
+      default)
+        for key in ${keys[@]+"${keys[@]}"}; do default+=("${name}:${key}"); done
+        ;;
+      *) common::die "Unknown emission class '${env_class[${name}]}' for ${name}." ;;
+    esac
+  done
+
+  if (( ${#native_feed[@]} > 0 )); then
+    # shellcheck disable=SC2312 # NUL delimited stream, a capture variable cannot carry it, printf and sort act on internal keys only
+    readarray -t -d '' native < <(printf '%s\0' "${!native_feed[@]}" | LC_ALL=C sort -z)
+  fi
+
+  env_emit_class=""
+  env_emit_origin=""
+  env::emit HARMONY_CLASS_OPERATOR "${operator[*]-}"
+  env::emit HARMONY_CLASS_DERIVED  "${derived[*]-}"
+  env::emit HARMONY_CLASS_LEGACY   "${legacy[*]-}"
+  env::emit HARMONY_CLASS_DEFAULT  "${default[*]-}"
+  env::emit HARMONY_CLASS_NATIVE   "${native[*]-}"
+  env::emit HARMONY_RESOLVE_DONE   "1"
+}
+
+run_resolve() {
+  parse_resolve_args "$@"
+
+  local dir="${SHARE_DIR}/harmony-${COMPONENT}"
+  read_ini_file "${dir}/harmony-env.shared.ini"
+  read_ini_file "${dir}/harmony-env.${COMPONENT}.ini"
+
+  local legacy_file="${dir}/harmony-env.${COMPONENT}.legacy.ini"
+  if [[ -f "${legacy_file}" ]]; then
+    read_ini_file "${legacy_file}"
+  fi
+
+  refuse_carrier_collisions
+  collect_reserved_names
+  discard_reserved_inputs
+  snapshot_input_environment
+  load_file_companions
+  apply_legacy_compat
+  resolve_variable_blocks
+  run_computes || return 1
+  run_validate
+  refuse_native_conflicts
+  apply_translations
+  emit_class_indexes
+  flush_emissions
+}
+
+run_env_input_keys() {
+  local -a row_keys=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --component) COMPONENT="$2"; shift 2 ;;
+      *) common::die "env-input-keys: unknown option: $1" ;;
+    esac
+  done
+  validate_component
+  readonly SHARE_DIR COMPONENT
+
+  local dir="${SHARE_DIR}/harmony-${COMPONENT}"
+  read_ini_file "${dir}/harmony-env.shared.ini"
+  read_ini_file "${dir}/harmony-env.${COMPONENT}.ini"
+  local legacy_file="${dir}/harmony-env.${COMPONENT}.legacy.ini"
+  if [[ -f "${legacy_file}" ]]; then
+    read_ini_file "${legacy_file}"
+  fi
+
+  local var key
+  local -a pairs=()
+  for var in "${var_order[@]}"; do
+    [[ -n "${ini_vars["${var}:translate"]+set}" ]] || continue
+    env_input_requires_catalog_name "${var}" || continue
+    common::translate_row_property_keys "${ini_vars["${var}:translate"]}" row_keys
+    for key in "${row_keys[@]}"; do
+      pairs+=("${key}=${var}")
+    done
+  done
+  (( ${#pairs[@]} > 0 )) || return 0
+  printf '%s\n' "${pairs[@]}" | LC_ALL=C sort
+}
+
+main() {
+  [[ $# -ge 1 ]] || common::die "Usage: harmony-env resolve|env-input-keys [flags]"
+  local subcmd="$1"; shift
+  case "${subcmd}" in
+    resolve)        run_resolve "$@" ;;
+    env-input-keys) run_env_input_keys "$@" ;;
+    *)              common::die "Unknown subcommand: ${subcmd} (expected resolve or env-input-keys)" ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

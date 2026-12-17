@@ -7,12 +7,15 @@ import org.gradle.api.provider.Provider
 import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.BuildConfig
 import org.niis.harmony.buildlogic.models.ComponentConfig
+import org.niis.harmony.buildlogic.models.VendorSource
+import org.niis.harmony.buildlogic.providers.BaseImageDigestsValueSource
 import org.niis.harmony.buildlogic.wiring.workflows.registerCleanWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerCompileWorkflow
 import org.niis.harmony.buildlogic.wiring.workflows.registerDebWorkflows
 import org.niis.harmony.buildlogic.wiring.workflows.registerDockerWorkflowForTarget
 import org.niis.harmony.buildlogic.wiring.workflows.registerPrintDockerBaseDigestsTask
 import org.niis.harmony.buildlogic.wiring.workflows.registerStagingWorkflows
+import org.niis.harmony.buildlogic.wiring.workflows.registerVerificationWorkflows
 
 object PluginWiring {
 
@@ -21,12 +24,18 @@ object PluginWiring {
     val build: BuildConfig,
     val components: Map<String, ComponentConfig>,
     val tools: ToolProviders,
-    val vendorResolver: (component: String, dependency: String, classifier: String?) -> Provider<RegularFile>
+    val vendorResolver: (component: String, dependency: String, classifier: String?) -> VendorFile
+  )
+
+  internal data class VendorFile(
+    val file: Provider<RegularFile>,
+    val source: VendorSource
   )
 
   data class ToolProviders(
     val docker: Provider<String>,
     val git: Provider<String>,
+    val bash: Provider<String>,
     val execTimeoutSeconds: Provider<Long>
   )
 
@@ -36,6 +45,7 @@ object PluginWiring {
     val context = createBuildContext(root)
 
     root.registerCleanWorkflows(context.components.values)
+    root.registerVerificationWorkflows(context.tools)
 
     context.components.values.forEach { componentConfig ->
       registerComponentWorkflows(componentConfig, context)
@@ -49,9 +59,11 @@ object PluginWiring {
     val components = buildConfig.components.get()
       .associateWith { name -> ConfigFactory.createComponentConfig(root, name, tools) }
 
+    val vendorFiles = mutableMapOf<Triple<String, String, String?>, VendorFile>()
     val vendorResolver = { componentName: String, dependency: String, classifier: String? ->
-      val componentConfig = components.getValue(componentName)
-      resolveVendorFile(root, componentConfig, dependency, classifier)
+      vendorFiles.getOrPut(Triple(componentName, dependency, classifier)) {
+        resolveVendorFile(root, components.getValue(componentName), dependency, classifier)
+      }
     }
 
     return BuildContext(root, buildConfig, components, tools, vendorResolver)
@@ -60,6 +72,7 @@ object PluginWiring {
   private fun createToolProviders(root: Project): ToolProviders = ToolProviders(
     docker = root.providers.gradleProperty("harmony.exec.docker").orElse("docker"),
     git = root.providers.gradleProperty("harmony.exec.git").orElse("git"),
+    bash = root.providers.gradleProperty("harmony.exec.bash").orElse("bash"),
     execTimeoutSeconds = root.providers.gradleProperty("harmony.exec.timeoutSec")
       .map { it.toLong() }
       .orElse(120L)
@@ -70,6 +83,14 @@ object PluginWiring {
     val stagingTasks = context.root.registerStagingWorkflows(component, context, dependsOn = compileTask)
 
     val dockerfileProvider = stagingTasks.docker.flatMap { it.stagingDir.file("Dockerfile") }
+
+    val sourceDockerfile = context.root.layout.projectDirectory
+      .file("components/${component.name}/packaging/docker/Dockerfile")
+    val baseImageDigestsProvider = context.root.providers.of(BaseImageDigestsValueSource::class.java) {
+      parameters.dockerExecutable.set(context.tools.docker)
+      parameters.dockerfile.set(sourceDockerfile)
+      parameters.execTimeoutSeconds.set(context.tools.execTimeoutSeconds)
+    }
 
     context.root.registerDockerWorkflowForTarget(
       nameForTask = component.name,
@@ -83,13 +104,13 @@ object PluginWiring {
       contextDirProvider = stagingTasks.docker.flatMap { it.stagingDir },
       dockerfileProvider = dockerfileProvider,
       stagingFingerprintProvider = stagingTasks.docker.flatMap { it.stagingFingerprint },
+      baseImageDigestsProvider = baseImageDigestsProvider,
       cacheRestoreOnly = context.build.cache.restoreOnly
     )
 
     context.root.registerPrintDockerBaseDigestsTask(
       nameForTask = component.name,
-      tools = context.tools,
-      dockerfileProvider = dockerfileProvider
+      baseImageDigestsProvider = baseImageDigestsProvider
     )
 
     val debTasksByDistro = context.root.registerDebWorkflows(component, context, stagingTasks.debByDistro)
@@ -106,51 +127,70 @@ object PluginWiring {
     componentConfig: ComponentConfig,
     dependency: String,
     classifier: String?
-  ): Provider<RegularFile> {
-    return componentConfig.vendor.resolveVersion(dependency).flatMap { version ->
-      val notation = componentConfig.vendor.resolveNotation(dependency, version, classifier)
-
-      val dep = project.dependencies.create(notation)
-      val config = project.configurations.detachedConfiguration(dep).apply {
-        isTransitive = false
-        attributes.attribute(
-          Usage.USAGE_ATTRIBUTE,
-          project.objects.named(Usage::class.java, Usage.JAVA_RUNTIME)
-        )
-      }
-      project.layout.file(project.provider { config.singleFile })
+  ): VendorFile {
+    val source = componentConfig.vendor.resolveSource(dependency)
+    val version: Provider<String> = when (source) {
+      is VendorSource.Pom -> source.pin.map { it.version }
+      is VendorSource.Property -> project.provider { source.version }
     }
+
+    val config = project.configurations.detachedConfiguration().apply {
+      isTransitive = false
+      attributes.attribute(
+        Usage.USAGE_ATTRIBUTE,
+        project.objects.named(Usage::class.java, Usage.JAVA_RUNTIME)
+      )
+      dependencies.addLater(
+        version.map {
+          project.dependencies.create(componentConfig.vendor.resolveNotation(dependency, it, classifier))
+        }
+      )
+
+      if (source is VendorSource.Pom) {
+        resolutionStrategy.disableDependencyVerification()
+      }
+    }
+
+    return VendorFile(
+      file = project.layout.file(project.provider { config.singleFile }),
+      source = source
+    )
   }
 
   private fun configureVendorRepositories(root: Project) {
     root.repositories.apply {
-      ivy {
-        name = "S6OverlayReleases"
-        url = root.uri("https://github.com/just-containers/s6-overlay/releases/download")
-        patternLayout { artifact("v[revision]/[artifact]-[classifier].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("s6-overlay", "s6-overlay") }
+      exclusiveContent {
+        forRepository {
+          ivy {
+            name = "S6OverlayReleases"
+            url = root.uri("https://github.com/just-containers/s6-overlay/releases/download")
+            patternLayout { artifact("v[revision]/[artifact]-[classifier].[ext]") }
+            metadataSources { artifact() }
+          }
+        }
+        filter { includeModule("s6-overlay", "s6-overlay") }
       }
-      ivy {
-        name = "LiquibaseReleases"
-        url = root.uri("https://github.com/liquibase/liquibase/releases/download")
-        patternLayout { artifact("v[revision]/liquibase-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("liquibase", "liquibase") }
+      exclusiveContent {
+        forRepository {
+          ivy {
+            name = "LiquibaseReleases"
+            url = root.uri("https://github.com/liquibase/liquibase/releases/download")
+            patternLayout { artifact("v[revision]/liquibase-[revision].[ext]") }
+            metadataSources { artifact() }
+          }
+        }
+        filter { includeModule("liquibase", "liquibase") }
       }
-      ivy {
-        name = "ApacheTomcatArchives9"
-        url = root.uri("https://archive.apache.org/dist/tomcat/tomcat-9")
-        patternLayout { artifact("v[revision]/bin/apache-tomcat-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("apache", "tomcat") }
-      }
-      ivy {
-        name = "ApacheTomcatArchives10"
-        url = root.uri("https://archive.apache.org/dist/tomcat/tomcat-10")
-        patternLayout { artifact("v[revision]/bin/apache-tomcat-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeModule("apache", "tomcat") }
+      exclusiveContent {
+        forRepository {
+          ivy {
+            name = "ApacheTomcatArchives10"
+            url = root.uri("https://archive.apache.org/dist/tomcat/tomcat-10")
+            patternLayout { artifact("v[revision]/bin/apache-tomcat-[revision].[ext]") }
+            metadataSources { artifact() }
+          }
+        }
+        filter { includeModule("apache", "tomcat") }
       }
       mavenCentral()
     }

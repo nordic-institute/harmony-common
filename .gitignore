@@ -3,6 +3,11 @@
 # ============================
 **/build/
 !src/**/build/
+build-logic/bin/
+!components/**/bin/
+!components/**/bin/**
+!tests/**/bin/
+!tests/**/bin/**
 
 # ============================
 # Java / Maven

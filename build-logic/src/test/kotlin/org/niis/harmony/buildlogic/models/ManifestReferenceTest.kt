@@ -22,6 +22,13 @@ class ManifestReferenceTest {
   }
 
   @Test
+  fun `parses component references`() {
+    val reference = ManifestReference.fromString("component:CHANGELOG.md")
+    val componentRef = assertIs<ComponentReference>(reference)
+    assertEquals("CHANGELOG.md", componentRef.path)
+  }
+
+  @Test
   fun `parses vendor references with classifier`() {
     val reference = ManifestReference.fromString("vendor:s6overlay:amd64")
     val vendor = assertIs<VendorReference>(reference)

@@ -1,0 +1,115 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 0077
+
+export LC_ALL=C.UTF-8
+
+ROTATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
+readonly ROTATE_LIB_DIR
+readonly ROTATE_SELF="${ROTATE_LIB_DIR%/lib}/bin/${BASH_SOURCE[0]##*/}"
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "${ROTATE_LIB_DIR}/harmony-common" || exit 1
+# shellcheck source=components/shared/overlays/common/usr/lib/component/bin/harmony-database
+source "${ROTATE_LIB_DIR}/../bin/harmony-database" || exit 1
+
+trap common::report_errexit ERR
+trap common::remove_private_runtime_directory EXIT
+trap 'common::resignal TERM' TERM
+
+readonly COMMON_STAGE="rotate-encryption-key"
+
+COMPONENT="${COMMON_PKG_DIR##*/}"
+COMPONENT="${COMPONENT#harmony-}"
+readonly COMPONENT
+
+IS_DEB_PLATFORM=false
+if [[ -f "${ROTATE_LIB_DIR}/harmony-deb" ]]; then
+  IS_DEB_PLATFORM=true
+  # shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+  source "${ROTATE_LIB_DIR}/harmony-deb" || exit 1
+fi
+readonly IS_DEB_PLATFORM
+
+deb::base64_payload_channel() {
+  deb::db_tls_payload_channel "$1"
+}
+
+readonly SECOND_STAGE_MARKER="--second-stage"
+
+IS_SECOND_STAGE=false
+if [[ $# -eq 1 && "$1" == "${SECOND_STAGE_MARKER}" ]]; then
+  IS_SECOND_STAGE=true
+elif (( $# > 0 )); then
+  common::die "Usage: harmony-rotate-encryption-key (no arguments: the key locations and credentials resolve from the component environment)"
+fi
+readonly IS_SECOND_STAGE
+
+rotation_tool_class() {
+  case "${COMPONENT}" in
+    ap)  printf 'eu.domibus.core.property.tools.HarmonyEncryptionKeyRotation' ;;
+    smp) printf 'eu.europa.ec.edelivery.smp.utils.HarmonyEncryptionKeyRotationTool' ;;
+    *)   common::die "Cannot derive the rotation tool from component '${COMPONENT}'." ;;
+  esac
+}
+
+run_rotation_tool() {
+  local db_password tool_class
+  common::secret_env_value HARMONY_DB_PASSWORD db_password
+  tool_class="$(rotation_tool_class)" || return 1
+  if ! HARMONY_DB_PASSWORD="${db_password}" java \
+      -cp "${COMMON_PKG_DIR}/webapps/ROOT/WEB-INF/lib/*:${COMMON_PKG_DIR}/tomcat/lib/*" \
+      "${tool_class}" \
+      --db-url "${HARMONY_DB_URL}" \
+      --db-user "${HARMONY_DB_USER}"; then
+    common::die "The rotation tool failed (see its output above). An interrupted rotation is resumed by re-running this tool: the persisted side file is reused, and the service refuses to start until the rotation completes."
+  fi
+}
+
+closing_guidance() {
+  common::log INFO "Encryption key rotation complete."
+  common::log INFO "The new key is live and the configuration values re-encrypted by this operation use it. Keep the matching previous key with historical backups and audit data that still require it."
+  common::log INFO "If this rotation responds to a suspected compromise, also regenerate or change the stored credentials themselves (the identity regeneration with new passwords in the installation guide): re-encrypting protects the material at rest, it does not change passwords an attacker may already have read."
+}
+
+main() {
+  declare -a floor_pointers=()
+  local current_user_id service_user_id="" stage="service"
+  current_user_id="$(id -u)"
+  if [[ "${IS_DEB_PLATFORM}" == true ]]; then
+    service_user_id="$(id -u "${DEB_PACKAGE}")" \
+      || common::die "The ${DEB_PACKAGE} service account does not exist: the package is not installed on this host."
+    stage="$(deb::privileged_stage "${current_user_id}" "${service_user_id}" "${IS_SECOND_STAGE}")"
+  fi
+
+  if [[ "${stage}" == "root" ]]; then
+    deb::require_service_stopped rotation
+    deb::refuse_unreproduced_environment_channels rotation
+    local -a handover=()
+    deb::service_account_command handover "${service_user_id}"
+    exec "${handover[@]}" "${ROTATE_SELF}" "${SECOND_STAGE_MARKER}"
+  fi
+
+  [[ "${stage}" == "service" ]] \
+    || common::die "harmony-rotate-encryption-key runs as the service user on this platform. Start it with sudo (sudo harmony-rotate-encryption-key), which hands the rotation to the service account."
+
+  if [[ "${IS_DEB_PLATFORM}" == true ]]; then
+    deb::compose_service_environment floor_pointers rotation
+    deb::settle_java_runtime
+  fi
+
+  common::private_runtime_directory rotation
+
+  common::resolve_component_env "${COMPONENT}" "${floor_pointers[*]}"
+
+  common::materialize_db_tls_ca_payload "${IS_DEB_PLATFORM}"
+
+  command -v java >/dev/null 2>&1 \
+    || common::die "java not found on PATH: re-encrypting the configuration store needs the component JVM."
+
+  common::require_db_coordinates rotation
+  common::wait_for_resolved_database
+  run_rotation_tool
+  closing_guidance
+}
+
+main

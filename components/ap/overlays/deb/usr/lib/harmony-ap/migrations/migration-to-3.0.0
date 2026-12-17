@@ -1,0 +1,168 @@
+#!/bin/bash
+
+MIGRATION_3_0_0_ADAPTER_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+readonly MIGRATION_3_0_0_ADAPTER_LIB_DIR
+# shellcheck source=components/shared/overlays/common/usr/lib/component/migrations/migration-to-3.0.0-secrets
+source "${MIGRATION_3_0_0_ADAPTER_LIB_DIR}/migration-to-3.0.0-secrets" || return 1
+
+# The path the 2.x installation called its configuration location.
+readonly MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME="/etc/harmony-ap"
+readonly MIGRATION_3_0_0_ADAPTER_LIVE_TREE="/etc/harmony-ap"
+readonly MIGRATION_3_0_0_ADAPTER_UNIT_DEFAULTS="/etc/default/harmony-ap"
+
+migration_3_0_0_adapter::prepare_package() {
+  deb::prepare_file "${DEB_DROPIN_HARMONY_FILE}" root:root 0644 022 "${DEB_DROPIN_HARMONY_HEADER}"
+}
+
+# The lines the 2.x installer wrote into setenv.sh across the admitted versions.
+# shellcheck disable=SC2016,SC1003 # the lines are literal text of a 2.x file, its dollar signs and its trailing backslashes included, compared and never expanded
+# shellcheck disable=SC2034 # migration_3_0_0_secrets::refuse_foreign_setenv_lines reads this array through its name
+readonly MIGRATION_3_0_0_ADAPTER_INSTALLER_SETENV_LINES=(
+  '#!/bin/sh'
+  '. /opt/harmony-ap/bin/setjavahome.sh'
+  'export JAVA_OPTS="$JAVA_OPTS \'
+  ' -Djava.rmi.server.hostname=127.0.0.1 \'
+  ' -Ddomibus.config.location=/etc/harmony-ap \'
+  ' -Ddomibus.config.location=/etc/harmony-ap -Ddomibus.work.location=/opt/harmony-ap/work \'
+  ' -Ddomibus.config.location=/etc/harmony-ap -Ddomibus.work.location=/var/opt/harmony-ap/work \'
+  ' -Ddomibus.work.location=/var/opt/harmony-ap/work \'
+  ' -Djavax.net.ssl.trustStore=/etc/harmony-ap/tls-truststore.jks \'
+  ' -Djavax.net.ssl.trustStore=/etc/harmony-ap/tls-truststore.p12 \'
+  ' -Djavax.net.ssl.trustStorePassword='
+)
+
+migration_3_0_0_adapter::origin_config() {
+  printf '%s%s' "${1%/}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+}
+
+migration_3_0_0_adapter::origin_home() {
+  printf '%s' "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+}
+
+# The 2.x installer of the Access Point kept its password answer.
+migration_3_0_0_adapter::origin_database_password() {
+  return 1
+}
+
+migration_3_0_0_adapter::refuse_before_connecting() {
+  local origin="${1%/}"
+
+  migration_3_0_0_secrets::refuse_unit_launcher_settings "${MIGRATION_3_0_0_ADAPTER_UNIT_DEFAULTS}" \
+    JAVA_OPTS CATALINA_OPTS CATALINA_TMPDIR
+  migration_3_0_0_secrets::refuse_foreign_setenv_lines "${origin}/opt/harmony-ap/bin/setenv.sh" \
+    MIGRATION_3_0_0_ADAPTER_INSTALLER_SETENV_LINES
+}
+
+migration_3_0_0_adapter::prepare_directories() {
+  :
+}
+
+# shellcheck disable=SC2034 # the locals below are output parameters, the migration helpers fill them in through namerefs
+migration_3_0_0_adapter::migrate_secrets() {
+  local origin="${1%/}"
+  local origin_config="${origin}${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}"
+  local properties="${origin_config}/domibus.properties"
+  local server_xml="${origin_config}/tomcat-conf/server.xml"
+
+  local identity_keystore_password="" identity_private_password="" identity_truststore_password=""
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.keystore.password"    identity_keystore_password || true
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.key.private.password" identity_private_password || true
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.truststore.password"  identity_truststore_password || true
+
+  local tls_keystore_password="" tls_truststore_password=""
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "keystorePass"   tls_keystore_password || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "truststorePass" tls_truststore_password || true
+
+  local identity_keystore_file="" identity_truststore_file="" tls_keystore_file="" tls_truststore_file=""
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.keystore.location"   identity_keystore_file || true
+  migration_3_0_0_secrets::extract_property "${properties}" "domibus.security.truststore.location" identity_truststore_file || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "keystoreFile"   tls_keystore_file || true
+  migration_3_0_0_secrets::extract_xml_attr "${server_xml}" "truststoreFile" tls_truststore_file || true
+
+  migration_3_0_0_secrets::import_password_file "${HARMONY_IDENTITY_KEYSTORE_PATH}.password" \
+    "${identity_keystore_password}" "identity keystore"
+  migration_3_0_0_secrets::import_private_password_file "${HARMONY_IDENTITY_KEYSTORE_PATH}" \
+    "${identity_private_password}" "${identity_keystore_password}"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_IDENTITY_TRUSTSTORE_PATH}.password" \
+    "${identity_truststore_password}" "identity truststore"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_TLS_KEYSTORE_PATH}.password" \
+    "${tls_keystore_password}" "TLS keystore"
+  migration_3_0_0_secrets::import_password_file "${HARMONY_TLS_TRUSTSTORE_PATH}.password" \
+    "${tls_truststore_password}" "TLS truststore"
+
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${identity_keystore_file}" \
+    "${HARMONY_IDENTITY_KEYSTORE_PATH}" "identity keystore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${identity_truststore_file}" \
+    "${HARMONY_IDENTITY_TRUSTSTORE_PATH}" "identity truststore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${tls_keystore_file}" \
+    "${HARMONY_TLS_KEYSTORE_PATH}" "TLS keystore"
+  migration_3_0_0_secrets::place_origin_file "${origin_config}" "${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}" "${tls_truststore_file}" \
+    "${HARMONY_TLS_TRUSTSTORE_PATH}" "TLS truststore"
+
+  migration_3_0_0_secrets::verify_imported
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_IDENTITY_KEYSTORE_PATH:-}" \
+    "${HARMONY_IDENTITY_KEYSTORE_TYPE:-}" "${identity_keystore_password}" "identity keystore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_IDENTITY_TRUSTSTORE_PATH:-}" \
+    "${HARMONY_IDENTITY_TRUSTSTORE_TYPE:-}" "${identity_truststore_password}" "identity truststore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_TLS_KEYSTORE_PATH:-}" \
+    "${HARMONY_TLS_KEYSTORE_TYPE:-}" "${tls_keystore_password}" "TLS keystore"
+  migration_3_0_0_secrets::verify_store_opens "${HARMONY_TLS_TRUSTSTORE_PATH:-}" \
+    "${HARMONY_TLS_TRUSTSTORE_TYPE:-}" "${tls_truststore_password}" "TLS truststore"
+
+  local live_key_home="${MIGRATION_3_0_0_ADAPTER_LIVE_TREE}/internal/encrypt"
+  if [[ -f "${live_key_home}/encrypted.key" ]]; then
+    migration_3_0_0_secrets::relocate_key_file "${live_key_home}/encrypted.key" \
+      "${HARMONY_ENCRYPTION_KEY_DIR}/encrypted.key" "property-encryption key"
+    migration_3_0_0_secrets::retire_path "${live_key_home}"
+  fi
+}
+
+# The maintscript retires two 2.x descriptors: dpkg removes an untouched copy
+# and keeps a modified one under the name read here.
+migration_3_0_0_adapter::notices() {
+  migration_3_0_0_secrets::notice_embedded_broker_jmx_account
+  migration_3_0_0_secrets::notice_external_broker
+
+  local retired_web_xml="${MIGRATION_3_0_0_ADAPTER_LIVE_TREE}/tomcat-conf/web.xml.dpkg-bak"
+  if [[ -f "${retired_web_xml}" ]]; then
+    common::log WARN "The customized Tomcat descriptor ${retired_web_xml} is conserved but no longer read. Adapt the customizations you still need into /etc/harmony-ap/tomcat/web.xml."
+  fi
+
+  local retired_broker_xml="${MIGRATION_3_0_0_ADAPTER_LIVE_TREE}/internal/activemq.xml.dpkg-bak"
+  if [[ -f "${retired_broker_xml}" ]]; then
+    common::log WARN "The customized broker configuration ${retired_broker_xml} is conserved but no longer read. Harmony 3.0.0 builds its broker from /etc/harmony-ap/activemq.xml. Adapt the customizations you still need there or declare HARMONY_BROKER_CONFIG_PATH."
+  fi
+}
+
+migration_3_0_0_adapter::complete() {
+  :
+}
+
+migration_3_0_0_adapter::restore_ws_plugin() {
+  local origin="${1%/}"
+  local relative="plugins/config/ws-plugin.properties"
+  local backed_up="${origin}${MIGRATION_3_0_0_ADAPTER_ORIGIN_HOME}/${relative}"
+  local restored="${MIGRATION_3_0_0_ADAPTER_LIVE_TREE}/${relative}"
+
+  [[ -f "${backed_up}" ]] || return 0
+  local grep_status=0
+  grep -q -E '^[[:space:]]*[^[:space:]#!]' "${backed_up}" || grep_status=$?
+  case "${grep_status}" in
+    0) ;;
+    1) return 0 ;;
+    *) common::die "Cannot read the 2.x plugin configuration at ${backed_up}, so it was not restored. Make the file readable by root. Restore the coherent database and external-material backup before repeating harmony-migrate." ;;
+  esac
+
+  if [[ -f "${restored}" ]]; then
+    if cmp -s "${backed_up}" "${restored}"; then
+      common::log INFO "The 2.x plugin configuration is already at ${restored}."
+    else
+      common::log WARN "${restored} exists and differs from the 2.x copy at ${backed_up}. The existing file is kept."
+    fi
+    return 0
+  fi
+
+  ( umask 0022 && install -D -o root -g harmony-ap -m 0640 "${backed_up}" "${restored}" ) \
+    || common::die "Cannot write the 2.x plugin configuration to ${restored}. Correct the write failure. Restore the coherent database and external-material backup before repeating harmony-migrate."
+  common::log INFO "The 2.x plugin configuration was restored at ${restored}. It is yours to maintain: the package does not touch it again."
+}

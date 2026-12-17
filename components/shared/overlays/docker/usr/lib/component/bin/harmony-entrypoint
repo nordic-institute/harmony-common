@@ -1,0 +1,98 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+readonly PKG_DIR
+readonly COMPONENT="${PKG_DIR##*/harmony-}"
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "${PKG_DIR}/lib/harmony-common" || exit 1
+
+trap common::report_errexit ERR
+
+readonly COMMON_STAGE="harmony-entrypoint"
+
+entrypoint_pre_resolve_derived=()
+
+apply_node_id() {
+  if common::derive_node_id; then
+    entrypoint_pre_resolve_derived+=(HARMONY_NODE_ID)
+  fi
+}
+
+apply_logging_defaults() {
+  if [[ -z "${HARMONY_LOG_SHELL_FORMAT+set}" ]]; then
+    HARMONY_LOG_SHELL_FORMAT=structured
+    entrypoint_pre_resolve_derived+=(HARMONY_LOG_SHELL_FORMAT)
+  fi
+  : "${HARMONY_VERSION:=UNDEFINED}"
+  : "${HARMONY_COMPONENT_LABEL:=Component}"
+  entrypoint_pre_resolve_derived+=(HARMONY_VERSION HARMONY_COMPONENT_LABEL)
+  export HARMONY_NODE_ID HARMONY_LOG_LEVEL HARMONY_LOG_SHELL_OUTPUT \
+         HARMONY_LOG_SHELL_TIMESTAMP_FORMAT \
+         HARMONY_LOG_SHELL_FORMAT HARMONY_VERSION HARMONY_COMPONENT_LABEL
+}
+
+log_startup_banner() {
+  local current_user_id current_group_id
+  current_user_id="$(id -u)"
+  current_group_id="$(id -g)"
+  common::log INFO "Starting Harmony ${HARMONY_COMPONENT_LABEL} version ${HARMONY_VERSION}"
+  common::log INFO "  User UID: ${current_user_id}"
+  common::log INFO "  User GID: ${current_group_id}"
+}
+
+apply_service_shutdown_bound() {
+  local milliseconds
+  milliseconds="$(common::duration_in ms "${HARMONY_SHUTDOWN_TIMEOUT}")" || return 1
+  printf '%s\n' "${milliseconds}" \
+    > "/etc/s6-overlay/s6-rc.d/svc-harmony${COMPONENT}/timeout-kill"
+}
+
+apply_init_only_bundle() {
+  local shipped_bundle=/etc/s6-overlay/user-bundles.d
+  local runtime_bundle="${HARMONY_RUNTIME_DIR}/user-bundles.d"
+  local service_entry="${runtime_bundle}/user/contents.d/svc-harmony${COMPONENT}"
+
+  install -d -m 0750 "${runtime_bundle}"
+  cp -R "${shipped_bundle}/." "${runtime_bundle}/"
+
+  [[ -e "${service_entry}" ]] \
+    || common::die "init-only mode found no ${service_entry}, refusing to start"
+  rm -f "${service_entry}"
+
+  export S6_RUNTIME_BUNDLEDIR="${runtime_bundle}"
+}
+
+main() {
+  apply_node_id
+  apply_logging_defaults
+  log_startup_banner
+
+  if [[ "${1:-}" == "init" ]]; then
+    common::log WARN "Init-only mode activated"
+    export HARMONY_INIT_ONLY=true
+    entrypoint_pre_resolve_derived+=(HARMONY_INIT_ONLY)
+    shift
+  fi
+
+  if [[ -r "${PKG_DIR}/lib/harmony-entrypoint-hook" ]]; then
+    # shellcheck disable=SC1091 # per-component optional target, only the AP ships one today
+    source "${PKG_DIR}/lib/harmony-entrypoint-hook" || exit 1
+    boot_hook::apply
+  fi
+
+  common::resolve_component_env "${COMPONENT}" "${entrypoint_pre_resolve_derived[*]}"
+  apply_service_shutdown_bound
+
+  if [[ "${HARMONY_INIT_ONLY:-false}" == "true" ]]; then
+    apply_init_only_bundle
+    exec /init /bin/true
+  fi
+
+  exec /init "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

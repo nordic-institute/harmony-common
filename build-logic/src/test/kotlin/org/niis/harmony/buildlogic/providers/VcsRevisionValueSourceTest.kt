@@ -45,8 +45,7 @@ class VcsRevisionValueSourceTest {
       ProcessRunner.execute(
         command = listOf("/usr/bin/git", "rev-parse", "--short", "HEAD"),
         workingDir = any(),
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -65,8 +64,7 @@ class VcsRevisionValueSourceTest {
       ProcessRunner.execute(
         command = listOf("/usr/bin/git", "rev-parse", "--short", "HEAD"),
         workingDir = project.projectDir,
-        timeoutSeconds = 5,
-        environment = any()
+        timeoutSeconds = 5
       )
     }
   }
@@ -77,7 +75,7 @@ class VcsRevisionValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 128,
       stdout = "",
@@ -106,7 +104,7 @@ class VcsRevisionValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 0,
       stdout = "   \n",
@@ -129,7 +127,7 @@ class VcsRevisionValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 0,
       stdout = "  def5678  \n",
@@ -154,8 +152,7 @@ class VcsRevisionValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = customRepoDir,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -174,8 +171,7 @@ class VcsRevisionValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = customRepoDir,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     }
   }

@@ -1,0 +1,390 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 0077
+
+export LC_ALL=C.UTF-8
+
+MIGRATE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
+readonly MIGRATE_LIB_DIR
+readonly MIGRATE_SELF="${MIGRATE_LIB_DIR%/lib}/bin/${BASH_SOURCE[0]##*/}"
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source "${MIGRATE_LIB_DIR}/harmony-common" || exit 1
+
+readonly COMMON_STAGE="migrate"
+
+COMPONENT="${COMMON_PKG_DIR##*/}"
+COMPONENT="${COMPONENT#harmony-}"
+readonly COMPONENT
+
+IS_DEB_PLATFORM=false
+if [[ -f "${MIGRATE_LIB_DIR}/harmony-deb" ]]; then
+  IS_DEB_PLATFORM=true
+  # shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+  source "${MIGRATE_LIB_DIR}/harmony-deb" || exit 1
+fi
+readonly IS_DEB_PLATFORM
+
+readonly MIGRATION_ADAPTER="${COMMON_PKG_DIR}/migrations/migration-to-3.0.0"
+if [[ -f "${MIGRATION_ADAPTER}" ]]; then
+  # shellcheck source=components/ap/overlays/deb/usr/lib/harmony-ap/migrations/migration-to-3.0.0
+  source "${MIGRATION_ADAPTER}" || exit 1
+fi
+
+lent_directories=()
+lent_ownerships=()
+lent_modes=()
+
+lend_backup_access() {
+  local backup="$1" service_group_id="$2"
+  local directory parent ownership mode
+  parent="$(dirname "${backup}")"
+  for directory in "${parent}" "${backup}"; do
+    ownership="$(stat -c '%u:%g' "${directory}")"
+    mode="$(stat -c '%a' "${directory}")"
+    lent_directories+=("${directory}")
+    lent_ownerships+=("${ownership}")
+    lent_modes+=("${mode}")
+    chgrp "${service_group_id}" "${directory}"
+    chmod 0750 "${directory}"
+  done
+}
+
+return_backup_access() {
+  local index
+  for (( index = ${#lent_directories[@]} - 1; index >= 0; index-- )); do
+    chown "${lent_ownerships[index]}" "${lent_directories[index]}" \
+      || common::log ERROR "Could not return the ownership of ${lent_directories[index]} to ${lent_ownerships[index]}."
+    chmod "${lent_modes[index]}" "${lent_directories[index]}" \
+      || common::log ERROR "Could not return the mode of ${lent_directories[index]} to ${lent_modes[index]}."
+  done
+  lent_directories=()
+}
+
+give_back() {
+  return_backup_access
+  common::remove_private_runtime_directory
+}
+
+trap common::report_errexit ERR
+trap give_back EXIT
+trap 'common::resignal TERM' TERM
+
+deb::base64_payload_channel() {
+  deb::db_tls_payload_channel "$1"
+}
+
+readonly SECOND_STAGE_MARKER="--second-stage"
+IS_SECOND_STAGE=false
+for argument in "$@"; do
+  case "${argument}" in
+    "${SECOND_STAGE_MARKER}") IS_SECOND_STAGE=true ;;
+    *) common::die "Usage: harmony-migrate (the 2.x installation, the database and the credentials resolve from this installation and its environment)" ;;
+  esac
+done
+readonly IS_SECOND_STAGE
+
+nothing_to_migrate() {
+  common::log INFO "No Harmony 2.x installation is pending migration here: nothing to do."
+  exit 0
+}
+
+deb_origin() {
+  local -n ref_migrate_deb_origin_origin="$1"
+  local ref_migrate_deb_origin_marker="${DEB_MIGRATION_MARKER_FILE}"
+
+  [[ -f "${ref_migrate_deb_origin_marker}" ]] || return 1
+  [[ -r "${ref_migrate_deb_origin_marker}" ]] || common::die "The migration marker ${ref_migrate_deb_origin_marker} exists and cannot be read by this user."
+  IFS= read -r ref_migrate_deb_origin_origin < "${ref_migrate_deb_origin_marker}" || true
+
+  local ref_migrate_deb_origin_backup_name="${ref_migrate_deb_origin_origin#"${DEB_MIGRATION_BACKUP_ROOT}/"}"
+  if [[ "${ref_migrate_deb_origin_origin}" != "${DEB_MIGRATION_BACKUP_ROOT}/${ref_migrate_deb_origin_backup_name}" ]] \
+     || [[ ! "${ref_migrate_deb_origin_backup_name}" =~ ^3\.0\.0(\.[0-9]+)?$ ]] \
+     || [[ -L "${DEB_MIGRATION_BACKUP_ROOT}" || ! -d "${DEB_MIGRATION_BACKUP_ROOT}" ]] \
+     || [[ -L "${ref_migrate_deb_origin_origin}" || ! -d "${ref_migrate_deb_origin_origin}" ]]; then
+    common::die "The migration marker ${ref_migrate_deb_origin_marker} does not name a backup of this package: it names '${ref_migrate_deb_origin_origin}', and a backup is ${DEB_MIGRATION_BACKUP_ROOT}/3.0.0 or that name with a numeric suffix, a directory under a directory, neither of them a link. Nothing was changed."
+  fi
+}
+
+database_password_declared() {
+  [[ -n "${HARMONY_DB_PASSWORD+set}${HARMONY_DB_PASSWORD_FILE+set}" ]]
+}
+
+recover_database_password() {
+  local origin="$1" password=""
+  migration_3_0_0_adapter::origin_database_password "${origin}" password || return 0
+  export HARMONY_DB_PASSWORD="${password}"
+  common::log INFO "No database credential is declared for this installation: the migration uses the database password of the 2.x configuration, and stores it as the installation's credential once the migration completes."
+}
+
+store_recovered_database_password() {
+  local origin="$1" password="" credential
+  credential="$(deb::credential_file HARMONY_DB_PASSWORD)"
+  [[ ! -e "${credential}" ]] \
+    || common::die "${credential} appeared during the migration and is kept. The migration is not complete. Restore the coherent backup before repeating the migration."
+  migration_3_0_0_adapter::origin_database_password "${origin}" password \
+    || common::die "The database password of the 2.x configuration can no longer be read from the backup. The migration is not complete."
+  deb::set_secret HARMONY_DB_PASSWORD "${password}"
+  [[ -s "${credential}" ]] \
+    || common::die "The database credential ${credential} could not be written. The migration is not complete."
+}
+
+run_root_stage() {
+  local origin="$1" service_user_id="$2"
+
+  deb::require_service_stopped migration
+  deb::refuse_unreproduced_environment_channels migration
+
+  unset HARMONY_DB_PASSWORD HARMONY_DB_PASSWORD_FILE
+  # shellcheck disable=SC2034 # filled through a nameref, this stage resolves nothing
+  local -a service_floor_pointers=()
+  local password_recovered=false
+  deb::compose_service_environment service_floor_pointers migration
+  database_password_declared || password_recovered=true
+
+  local service_group_id
+  service_group_id="$(id -g "${DEB_PACKAGE}")" \
+    || common::die "The ${DEB_PACKAGE} service account has no group: the package is not installed on this host."
+  lend_backup_access "${origin}" "${service_group_id}"
+
+  local -a handover=() second_stage=("${MIGRATE_SELF}" "${SECOND_STAGE_MARKER}")
+  deb::service_account_command handover "${service_user_id}"
+
+  local child_status=0
+  "${handover[@]}" "${second_stage[@]}" || child_status=$?
+
+  if (( child_status == 0 )); then
+    if [[ "${COMPONENT}" == ap ]]; then
+      migration_3_0_0_adapter::restore_ws_plugin "${origin}"
+    fi
+    if [[ "${password_recovered}" == true ]]; then
+      store_recovered_database_password "${origin}"
+    fi
+    rm -f "${DEB_MIGRATION_MARKER_FILE}"
+    common::log INFO "Migration complete."
+  fi
+  exit "${child_status}"
+}
+
+settle_installer_variables() {
+  local entry name file status later
+  local -A judged=()
+  migration_3_0_0_secrets_installer_variables=()
+  for entry in ${HARMONY_CLASS_OPERATOR:-}; do
+    name="${entry%%:*}"
+    [[ -z "${judged[${name}]:-}" ]] || continue
+    judged["${name}"]=1
+
+    status=0
+    deb::read_dropin_value "${DEB_DROPIN_HARMONY_FILE}" "${name}" >/dev/null || status=$?
+    case "${status}" in
+      0) ;;
+      1) continue ;;
+      *) deb::die_on_unreadable_dropin ;;
+    esac
+
+    later=false
+    for file in "${DEB_DROPIN_CONFIGS_DIR}"/*.conf; do
+      [[ -e "${file}" ]] || continue
+      [[ "${file##*/}" > "10-debconf.conf" ]] || continue
+      status=0
+      deb::read_dropin_value "${file}" "${name}" >/dev/null || status=$?
+      case "${status}" in
+        0) later=true; break ;;
+        1) ;;
+        *) deb::die_on_unreadable_dropin ;;
+      esac
+    done
+    [[ "${later}" == true ]] || migration_3_0_0_secrets_installer_variables+=("${name}")
+  done
+}
+
+component_tool() {
+  local origin="$1" phase="$2"
+  local -a arguments=()
+
+  case "${COMPONENT}" in
+    ap)
+      local origin_config origin_home deployment_pairs installer_variables
+      origin_config="$(migration_3_0_0_adapter::origin_config "${origin}")"
+      origin_home="$(migration_3_0_0_adapter::origin_home)"
+      deployment_pairs="$(harmony-env env-input-keys --component "${COMPONENT}")" \
+        || common::die "The settings this deployment owns could not be listed from the catalog."
+      arguments=(
+        eu.domibus.core.property.tools.HarmonyConfigImport
+        --origin-config "${origin_config}"
+        --origin-home "${origin_home}"
+        --deployment-keys "${deployment_pairs//$'\n'/,}"
+      )
+      if (( ${#migration_3_0_0_secrets_installer_variables[@]} > 0 )); then
+        printf -v installer_variables '%s,' "${migration_3_0_0_secrets_installer_variables[@]}"
+        arguments+=(--installer-variables "${installer_variables%,}")
+      fi
+      if [[ "${phase}" == write ]]; then
+        arguments+=(--db-url "${HARMONY_DB_URL}" --db-user "${HARMONY_DB_USER}")
+      fi
+      ;;
+    smp)
+      arguments=(
+        eu.europa.ec.edelivery.smp.utils.HarmonyConfigUpgradeTool
+        --db-url "${HARMONY_DB_URL}"
+        --db-user "${HARMONY_DB_USER}"
+      )
+      ;;
+    *) common::die "Cannot derive the migration tool from component '${COMPONENT}'." ;;
+  esac
+  [[ "${phase}" == write ]] || arguments+=(--dry-run)
+
+  local db_password
+  common::secret_env_value HARMONY_DB_PASSWORD db_password
+  HARMONY_DB_PASSWORD="${db_password}" java \
+    -cp "${COMMON_PKG_DIR}/webapps/ROOT/WEB-INF/lib/*:${COMMON_PKG_DIR}/tomcat/lib/*" \
+    "${arguments[@]}"
+}
+
+tool_refused() {
+  case "$1" in
+    0) return 1 ;;
+    2) return 0 ;;
+    *) common::die "The migration tool failed (see its output above). Correct the cause. If the run modified the database or source, restore the coherent backup before repeating the migration." ;;
+  esac
+}
+
+end_refused() {
+  common::log ERROR "The migration is refused: the lines above name what to declare or repair. Nothing was written."
+  exit 2
+}
+
+schema_update() {
+  HARMONY_DB_PASSWORD="$5" harmony-database \
+    --mode liquibase \
+    --stage "${COMMON_STAGE}" \
+    --db-url "$2" \
+    --db-driver-class "$3" \
+    --db-user "$4" \
+    --db-tls-mode "$6" \
+    --db-tls-ca-path "$7" \
+    --changelog-file "$1" \
+    --indent-output \
+    -- update
+}
+
+run_schema_stage() {
+  local password
+  common::secret_env_value HARMONY_DB_PASSWORD password
+  common::log INFO "Applying the application database migrations."
+  schema_update db.changelog.xml "${HARMONY_DB_URL}" "${HARMONY_DB_DRIVER}" "${HARMONY_DB_USER}" \
+    "${password}" "${HARMONY_DB_TLS_MODE}" "${HARMONY_DB_TLS_CA_PATH:-}"
+
+  [[ "${COMPONENT}" == ap ]] || return 0
+
+  local scheduler_host="${HARMONY_SCHEDULER_DB_HOST:-${HARMONY_DB_HOST}}"
+  local scheduler_port="${HARMONY_SCHEDULER_DB_PORT:-${HARMONY_DB_PORT}}"
+  local scheduler_user="${HARMONY_SCHEDULER_DB_USER:-${HARMONY_DB_USER}}"
+  if [[ "${scheduler_host}:${scheduler_port}" != "${HARMONY_DB_HOST}:${HARMONY_DB_PORT}" ]]; then
+    harmony-database \
+      --mode wait-for-db \
+      --stage "${COMMON_STAGE}" \
+      --db-host "${scheduler_host}" \
+      --db-port "${scheduler_port}" \
+      --db-user "${scheduler_user}"
+  fi
+
+  local scheduler_password
+  common::secret_env_value HARMONY_SCHEDULER_DB_PASSWORD scheduler_password
+  [[ -n "${scheduler_password}" ]] || scheduler_password="${password}"
+  common::log INFO "Applying the scheduler database migrations."
+  schema_update db.changelog-scheduler.xml \
+    "${HARMONY_SCHEDULER_DB_URL:-${HARMONY_DB_URL}}" \
+    "${HARMONY_SCHEDULER_DB_DRIVER:-${HARMONY_DB_DRIVER}}" \
+    "${scheduler_user}" \
+    "${scheduler_password}" \
+    "${HARMONY_SCHEDULER_DB_TLS_MODE:-${HARMONY_DB_TLS_MODE}}" \
+    "${HARMONY_SCHEDULER_DB_TLS_CA_PATH:-${HARMONY_DB_TLS_CA_PATH:-}}"
+}
+
+main() {
+  [[ -f "${MIGRATION_ADAPTER}" ]] || nothing_to_migrate
+
+  declare -a floor_pointers=()
+  local current_user_id service_user_id="" stage="service" origin="" password_recovery=false
+  current_user_id="$(id -u)"
+  if [[ "${IS_DEB_PLATFORM}" == true ]]; then
+    service_user_id="$(id -u "${DEB_PACKAGE}")" \
+      || common::die "The ${DEB_PACKAGE} service account does not exist: the package is not installed on this host."
+    stage="$(deb::privileged_stage "${current_user_id}" "${service_user_id}" "${IS_SECOND_STAGE}")"
+    [[ "${stage}" != refused ]] \
+      || common::die "harmony-migrate runs as the service user on this platform. Start it with sudo (sudo harmony-migrate), which hands the migration to the service account."
+    deb_origin origin || nothing_to_migrate
+  fi
+
+  if [[ "${stage}" == "root" ]]; then
+    run_root_stage "${origin}" "${service_user_id}"
+  fi
+
+  if [[ "${IS_DEB_PLATFORM}" == true ]]; then
+    deb::compose_service_environment floor_pointers migration
+    deb::settle_java_runtime
+    database_password_declared || password_recovery=true
+  fi
+
+  common::private_runtime_directory migration
+
+  common::resolve_component_env "${COMPONENT}" "${floor_pointers[*]}"
+
+  if [[ "${IS_DEB_PLATFORM}" == false ]]; then
+    origin="${HARMONY_DATA_DIR}"
+    [[ -f "${origin}/etc/domibus.properties" ]] || nothing_to_migrate
+  fi
+
+  common::materialize_db_tls_ca_payload "${IS_DEB_PLATFORM}"
+
+  command -v java >/dev/null 2>&1 \
+    || common::die "java not found on PATH: the migration needs the component JVM."
+
+  if [[ "${password_recovery}" == true ]]; then
+    recover_database_password "${origin}"
+  fi
+  common::require_db_coordinates migration
+
+  if [[ "${IS_DEB_PLATFORM}" == true ]]; then
+    settle_installer_variables
+  fi
+  migration_3_0_0_adapter::refuse_before_connecting "${origin}"
+  local tool_status=0
+  if [[ "${COMPONENT}" == ap ]]; then
+    component_tool "${origin}" evaluate || tool_status=$?
+  fi
+  if tool_refused "${tool_status}" || migration_3_0_0_secrets::refused; then
+    end_refused
+  fi
+
+  common::wait_for_resolved_database
+  tool_status=0
+  if [[ "${COMPONENT}" == smp ]]; then
+    component_tool "${origin}" evaluate || tool_status=$?
+  fi
+  MIGRATION_3_0_0_SECRETS_DRY_RUN=true migration_3_0_0_adapter::migrate_secrets "${origin}"
+  if tool_refused "${tool_status}"; then
+    end_refused
+  fi
+
+  migration_3_0_0_adapter::prepare_directories
+  migration_3_0_0_secrets::relabel_ledger
+  run_schema_stage
+  MIGRATION_3_0_0_SECRETS_DRY_RUN=false migration_3_0_0_adapter::migrate_secrets "${origin}"
+
+  tool_status=0
+  component_tool "${origin}" write || tool_status=$?
+  if tool_refused "${tool_status}"; then
+    common::log ERROR "The migration is refused: the lines above name what to declare or repair. The schema and the secrets have been modified. Restore the coherent backup before repeating the migration."
+    exit 2
+  fi
+
+  migration_3_0_0_adapter::notices "${origin}"
+  migration_3_0_0_adapter::complete "${origin}"
+  if [[ "${IS_DEB_PLATFORM}" == false ]]; then
+    common::log INFO "Migration complete."
+  fi
+}
+
+main

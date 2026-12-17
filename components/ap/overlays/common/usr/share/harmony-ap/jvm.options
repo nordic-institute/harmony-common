@@ -1,0 +1,25 @@
+-Xms256m
+-Xmx512m
+-XX:+UseParallelGC
+-XX:+ExitOnOutOfMemoryError
+-XX:MaxMetaspaceSize=256m
+
+-Djava.awt.headless=true
+-Djava.security.egd=file:/dev/urandom
+
+# A failure Tomcat propagates while the server initializes ends the JVM with
+# an error instead of leaving a process that never serves.
+-Dorg.apache.catalina.startup.EXIT_ON_INIT_FAILURE=true
+
+# The MariaDB driver ships in tomcat/lib, where the web application's slf4j is
+# not visible, so it writes every server error packet to standard output.
+-Dmariadb.logging.fallback=JDK
+
+# The openings and the URL handler Tomcat's own launcher adds for its version.
+-Djava.protocol.handler.pkgs=org.apache.catalina.webresources
+--add-opens=java.base/java.lang=ALL-UNNAMED
+--add-opens=java.base/java.lang.reflect=ALL-UNNAMED
+--add-opens=java.base/java.io=ALL-UNNAMED
+--add-opens=java.base/java.util=ALL-UNNAMED
+--add-opens=java.base/java.util.concurrent=ALL-UNNAMED
+--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED
