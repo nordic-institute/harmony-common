@@ -33,11 +33,12 @@ with no test file has nothing this level can judge.
     ./gradlew check
     ./gradlew testShell -Pharmony.exec.bash=/path/to/bash
 
-`check` runs these tests and the unit tests of the build logic, and `testShell` runs
-them alone. The tests are run through Gradle and no other way: it starts Bats at the
-root of the repository and makes a function run through `run` stop where it stops in
-the shipped code. They need bash 5 or later, which `harmony.exec.bash` names where the
-first `bash` on `PATH` is older, and `openssl` and a JDK's `keytool` on `PATH`.
+`check` runs these tests, the unit tests of the build logic and shellcheck, and
+`testShell` runs them alone. The tests are run through Gradle and no other way: it
+starts Bats at the root of the repository and makes a function run through `run` stop
+where it stops in the shipped code. They need bash 5 or later, which
+`harmony.exec.bash` names where the first `bash` on `PATH` is older, and `openssl`
+and a JDK's `keytool` on `PATH`.
 The logger's JSON case additionally needs `jq`. If it is unavailable, Bats skips
 only that case and reports the reason. Plain and structured logging still run.
 A skipped case represents coverage not executed. Complete verification includes

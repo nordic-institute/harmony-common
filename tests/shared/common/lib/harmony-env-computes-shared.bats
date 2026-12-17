@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# shellcheck extended-analysis=local # the full analysis is slow here
 # shellcheck disable=SC2030,SC2031 # bats runs each test in a process of its own
 load ../../../test_helper.bash
 

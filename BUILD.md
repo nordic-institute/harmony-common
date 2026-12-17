@@ -91,8 +91,9 @@ These run automatically as dependencies but can be invoked directly:
 - Similar tasks exist for SMP
 
 ### Verification Tasks
-- `check` - Run the unit tests of the `build-logic` plugin and the Bats tests under `tests/` through `testShell`. It compiles no component and stages nothing.
+- `check` - Run the unit tests of the `build-logic` plugin, the Bats tests under `tests/` through `testShell`, and shellcheck through `lintShell`. It compiles no component and stages nothing.
 - `testShell` - Run the Bats tests under `tests/` alone. See [Run the repository's own tests](#run-the-repositorys-own-tests).
+- `lintShell` - Run shellcheck alone over the shell files under `components/`, `tests/` and `doc/examples/`. See [Run the repository's own tests](#run-the-repositorys-own-tests).
 
 ### Cleanup Tasks
 - `clean` - Remove the `build/` directory
@@ -384,9 +385,14 @@ To work on just the Access Point:
 ```bash
 ./gradlew check
 ./gradlew testShell -Pharmony.exec.bash=/opt/homebrew/bin/bash
+./gradlew lintShell
 ```
 
-`check` runs the unit tests of the `build-logic` plugin and the Bats tests under `tests/`, and `testShell` runs the Bats tests alone. The Bats tests need bash 5 or later: where the first `bash` on `PATH` is older, as on macOS, `harmony.exec.bash` names one. The JUnit report is written to `build/reports/bats/`. How a test is written and where it lives is described in [tests/README.md](tests/README.md).
+`check` runs the unit tests of the `build-logic` plugin, the Bats tests under `tests/` and shellcheck. `testShell` runs the Bats tests alone and `lintShell` runs shellcheck alone.
+
+The Bats tests need bash 5 or later: where the first `bash` on `PATH` is older, as on macOS, `harmony.exec.bash` names one. The JUnit report is written to `build/reports/bats/`. How a test is written and where it lives is described in [tests/README.md](tests/README.md).
+
+`lintShell` downloads the shellcheck release that `build-logic/gradle/libs.versions.toml` names, for macOS or Linux on x86_64 or arm64, so nothing has to be installed. It checks every `.sh`, `.bash` and `.bats` file and every file with a `sh` or `bash` shebang, under the settings of `.shellcheckrc`, and any finding fails it. The findings are written to `build/reports/shellcheck/report.txt`. To run shellcheck by hand, use the same version from the root of the repository.
 
 ## Advanced Topics
 
@@ -617,6 +623,7 @@ Notes:
 - `--refresh-dependencies` makes the run behave like a fresh consumer rather than like this machine.
 - `buildDebAp` and `buildDebSmp` cover every configured distribution. For Docker the staging tasks are enough, because `buildDocker*` adds nothing to Gradle's resolution.
 - Gradle never removes an entry whose consumer is gone: when a dependency leaves, its entries are removed by hand in the same change.
+- A run records the shellcheck archive of its own platform alone. When the shellcheck version changes, write the entries of the four platforms by hand, with the SHA-256 that its GitHub release page publishes for each `.tar.gz`.
 
 #### Recovering from a verification failure
 

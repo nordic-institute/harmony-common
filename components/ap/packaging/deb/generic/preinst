@@ -34,7 +34,7 @@ prepare_migration_to_300() {
   for src in /etc/harmony-ap /opt/harmony-ap/setup; do
     [[ -d "${src}" ]] || continue
     mkdir -p "${backup_dir}${src}"
-    cp -rp "${src}/." "${backup_dir}${src}/"
+    cp -Rp "${src}/." "${backup_dir}${src}/"
   done
 
   if [[ -f /opt/harmony-ap/bin/setenv.sh ]]; then
@@ -44,12 +44,12 @@ prepare_migration_to_300() {
 
   if [[ -d /opt/harmony-ap/work ]]; then
     mkdir -p "${backup_dir}/opt/harmony-ap"
-    cp -rp /opt/harmony-ap/work "${backup_dir}/opt/harmony-ap/"
+    cp -Rp /opt/harmony-ap/work "${backup_dir}/opt/harmony-ap/"
   fi
 
   if [[ -d /var/opt/harmony-ap/work ]]; then
     mkdir -p "${backup_dir}/var/opt/harmony-ap"
-    cp -rp /var/opt/harmony-ap/work "${backup_dir}/var/opt/harmony-ap/"
+    cp -Rp /var/opt/harmony-ap/work "${backup_dir}/var/opt/harmony-ap/"
   fi
 
   log "Backup created at ${backup_dir}"

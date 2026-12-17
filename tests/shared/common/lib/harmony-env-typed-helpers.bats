@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# shellcheck extended-analysis=local # the full analysis is slow here
 load ../../../test_helper.bash
 
 @test "typed_helpers::normalize_byte_size: prints the byte count when the value is integer bytes or carries an IEC unit" {

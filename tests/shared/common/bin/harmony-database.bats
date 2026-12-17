@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# shellcheck extended-analysis=local # the full analysis is slow here
 load ../../../test_helper.bash
 
 prepare_database_package() {

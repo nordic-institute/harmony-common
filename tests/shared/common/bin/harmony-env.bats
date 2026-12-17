@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# shellcheck extended-analysis=local # the full analysis is slow here
 load ../../../test_helper.bash
 
 seed_translate_rows() {
@@ -895,12 +896,13 @@ seed_translate_rows() {
 # The subcommand runs from a staged tree, where it finds its catalogs, under an
 # environment that sets no conditional reference.
 @test "run_env_input_keys: lists one key=NAME pair per line in C order when run over the AP catalog" {
-  local stage="${BATS_TEST_TMPDIR}/stage" line
+  local stage="${BATS_TEST_TMPDIR}/stage" line sorted
   mkdir -p "${stage}/usr/lib/harmony-ap" "${stage}/usr/share/harmony-ap"
   cp -a components/shared/overlays/common/usr/lib/component/. "${stage}/usr/lib/harmony-ap/"
   cp -a components/shared/overlays/common/usr/share/component/. "${stage}/usr/share/harmony-ap/"
   cp -a components/ap/overlays/common/usr/share/harmony-ap/. "${stage}/usr/share/harmony-ap/"
 
+  # shellcheck disable=SC2031 # bats runs each test in a process of its own
   run env -i PATH="${PATH}" "${BASH}" "${stage}/usr/lib/harmony-ap/bin/harmony-env" env-input-keys --component ap
 
   assert_success
@@ -908,7 +910,8 @@ seed_translate_rows() {
   for line in "${lines[@]}"; do
     [[ "${line}" =~ ^[A-Za-z0-9._-]+=HARMONY_[A-Z0-9_]+$ ]] || fail "not a key=NAME pair: ${line}"
   done
-  assert_equal "$(printf '%s\n' "${lines[@]}" | LC_ALL=C sort -u)" "${output}"
+  sorted="$(printf '%s\n' "${lines[@]}" | LC_ALL=C sort -u)"
+  assert_equal "${sorted}" "${output}"
   assert_line domibus.quartz.datasource.password=HARMONY_SCHEDULER_DB_PASSWORD
   assert_line domibus.quartz.datasource.url=HARMONY_SCHEDULER_DB_URL
 }

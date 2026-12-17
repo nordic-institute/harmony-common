@@ -32,12 +32,12 @@ prepare_migration_to_300() {
 
   if [[ -d /etc/harmony-smp ]]; then
     mkdir -p "${backup_dir}/etc/harmony-smp"
-    cp -rp /etc/harmony-smp/. "${backup_dir}/etc/harmony-smp/"
+    cp -Rp /etc/harmony-smp/. "${backup_dir}/etc/harmony-smp/"
   fi
 
   if [[ -d /opt/harmony-smp/setup ]]; then
     mkdir -p "${backup_dir}/opt/harmony-smp/setup"
-    cp -rp /opt/harmony-smp/setup/. "${backup_dir}/opt/harmony-smp/setup/"
+    cp -Rp /opt/harmony-smp/setup/. "${backup_dir}/opt/harmony-smp/setup/"
   fi
 
   if [[ -f /opt/harmony-smp/bin/setenv.sh ]]; then

@@ -32,10 +32,10 @@ find config/certs -type d -exec chmod 755 {} \;
 find config/certs -type f -exec chmod 644 {} \;
 
 echo "Waiting for Elasticsearch availability"
-until curl -s \
+until response="$(curl -s \
     --cacert config/certs/ca/ca.crt \
-    https://elasticsearch-node:9200 \
-  | grep -q "missing authentication credentials"; do
+    https://elasticsearch-node:9200)" \
+  && [[ "${response}" == *"missing authentication credentials"* ]]; do
   sleep 5
 done
 

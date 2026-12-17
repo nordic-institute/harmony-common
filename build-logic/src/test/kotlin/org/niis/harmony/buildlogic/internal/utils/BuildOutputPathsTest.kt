@@ -119,4 +119,18 @@ class BuildOutputPathsTest {
     val relative = dir.relativeTo(buildDir).toString().replace('\\', '/')
     assertEquals("reports/bats", relative)
   }
+
+  @Test
+  fun `provides shellcheck tools dir`() {
+    val dir = BuildOutputPaths.shellcheckToolsDir(project).get().asFile.toPath()
+    val relative = dir.relativeTo(buildDir).toString().replace('\\', '/')
+    assertEquals("tools/shellcheck", relative)
+  }
+
+  @Test
+  fun `provides shellcheck report`() {
+    val file = BuildOutputPaths.shellcheckReport(project).get().asFile.toPath()
+    val relative = file.relativeTo(buildDir).toString().replace('\\', '/')
+    assertEquals("reports/shellcheck/report.txt", relative)
+  }
 }

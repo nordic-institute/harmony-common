@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# shellcheck extended-analysis=local # the full analysis is slow here
 load ../../../test_helper.bash
 
 @test "common::db_client_command: names the MariaDB commands when a mariadb client is found on PATH" {

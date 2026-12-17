@@ -63,4 +63,10 @@ object BuildOutputPaths {
 
   fun batsReportsDir(project: Project): Provider<Directory> =
     project.layout.buildDirectory.dir("reports/bats")
+
+  fun shellcheckToolsDir(project: Project): Provider<Directory> =
+    project.layout.buildDirectory.dir("tools/shellcheck")
+
+  fun shellcheckReport(project: Project): Provider<RegularFile> =
+    project.layout.buildDirectory.file("reports/shellcheck/report.txt")
 }
