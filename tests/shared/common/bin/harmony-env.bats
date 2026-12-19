@@ -405,6 +405,29 @@ seed_translate_rows() {
   assert_equal "${env_class[HARMONY_T_ZONE]}" default
 }
 
+@test "run_computes: fails at the first compute that fails and runs none after it" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-env
+  compute_order=(t_first t_second)
+  ini_computes[t_first:fn]=t_first_compute
+  ini_computes[t_second:fn]=t_second_compute
+  ran=()
+  # shellcheck disable=SC2329 # started by run_computes
+  t_first_compute() {
+    ran+=(first)
+    return 1
+  }
+  # shellcheck disable=SC2329 # started by run_computes
+  t_second_compute() {
+    ran+=(second)
+  }
+
+  computes_status=0
+  run_computes || computes_status=$?
+
+  assert_equal "${computes_status}" 1
+  assert_equal "${ran[*]}" first
+}
+
 @test "compare_quantities: orders two quantities without overflowing when their units differ" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-env
 

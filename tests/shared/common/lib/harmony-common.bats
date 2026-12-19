@@ -177,7 +177,7 @@ load ../../../test_helper.bash
   source components/shared/overlays/common/usr/lib/component/lib/harmony-common
   # shellcheck disable=SC2329 # started by common::resolve_component_env
   harmony-env() {
-    arguments=("$@")
+    printf '%s\n' "$@" > "${BATS_TEST_TMPDIR}/resolve.arguments"
     printf '%s\0' "HARMONY_T_PLAIN=a value" $'HARMONY_T_MULTILINE=line1\n\tline2' "HARMONY_RESOLVE_DONE=1"
   }
 
@@ -188,8 +188,39 @@ load ../../../test_helper.bash
   assert_equal "${HARMONY_NODE_ID}" node-a-example
   seen_by_child="$(printenv HARMONY_T_PLAIN)"
   assert_equal "${seen_by_child}" "a value"
+  readarray -t arguments < "${BATS_TEST_TMPDIR}/resolve.arguments"
   assert_equal "${#arguments[@]}" 9
   assert_equal "${arguments[*]}" "resolve --component ap --derived HARMONY_NODE_ID --derived HARMONY_T_INJECTED --derived HARMONY_T_OTHER"
+}
+
+@test "common::resolve_component_env: declares the runtime directory derived when a private one was made" {
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-common
+  # shellcheck disable=SC2329 # started by common::resolve_component_env
+  harmony-env() {
+    printf '%s\n' "$@" > "${BATS_TEST_TMPDIR}/resolve.arguments"
+    printf '%s\0' "HARMONY_RESOLVE_DONE=1"
+  }
+
+  TMPDIR="${BATS_TEST_TMPDIR}" common::private_runtime_directory "test operation"
+  private_directory="${HARMONY_RUNTIME_DIR}"
+  HOSTNAME=node-a common::resolve_component_env ap
+  common::remove_private_runtime_directory
+
+  readarray -t arguments < "${BATS_TEST_TMPDIR}/resolve.arguments"
+  assert_equal "${arguments[*]}" "resolve --component ap --derived HARMONY_NODE_ID --derived HARMONY_RUNTIME_DIR"
+  assert_dir_not_exists "${private_directory}"
+}
+
+@test "common::resolve_component_env: completes the hand-off when TMPDIR names a directory that does not exist" {
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-common
+  # shellcheck disable=SC2329 # started by common::resolve_component_env
+  harmony-env() {
+    printf '%s\0' "HARMONY_T_PLAIN=a value" "HARMONY_RESOLVE_DONE=1"
+  }
+
+  TMPDIR="${BATS_TEST_TMPDIR}/absent" common::resolve_component_env ap
+
+  assert_equal "${HARMONY_T_PLAIN}" "a value"
 }
 
 @test "common::resolve_component_env: refuses when the hand-off lacks the sentinel" {

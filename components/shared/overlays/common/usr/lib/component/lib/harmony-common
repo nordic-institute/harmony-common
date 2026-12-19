@@ -170,22 +170,21 @@ common::resolve_component_env() {
   if common::derive_node_id; then
     resolve_args+=(--derived HARMONY_NODE_ID)
   fi
+  if [[ -n "${common_private_runtime_dir}" ]]; then
+    resolve_args+=(--derived HARMONY_RUNTIME_DIR)
+  fi
   local name
   for name in ${injected}; do
     resolve_args+=(--derived "${name}")
   done
 
-  local resolved kv
-  resolved="$(mktemp)"
-  if ! harmony-env "${resolve_args[@]}" > "${resolved}"; then
-    rm -f "${resolved}"
-    common::die "harmony-env resolve failed, refusing to start"
-  fi
+  local kv
+  # shellcheck disable=SC2312 # the resolver's status is read by the wait right after
   while IFS= read -r -d '' kv; do
     # shellcheck disable=SC2163 # each record is a KEY=VALUE assignment, not a variable name
     export "${kv}"
-  done < "${resolved}"
-  rm -f "${resolved}"
+  done < <(harmony-env "${resolve_args[@]}" || exit "$?")
+  wait "$!" || common::die "harmony-env resolve failed, refusing to start"
   [[ "${HARMONY_RESOLVE_DONE:-}" == "1" ]] \
     || common::die "resolve did not complete (HARMONY_RESOLVE_DONE missing), refusing to start"
 }

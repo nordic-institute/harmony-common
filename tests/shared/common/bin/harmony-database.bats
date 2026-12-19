@@ -107,14 +107,19 @@ fill_liquibase_globals() {
   assert_output $'h\n3306\nsch/extra'
 }
 
-@test "database::parse_url: refuses when the URL has no schema" {
+@test "database::parse_url: refuses when the URL has no schema or names a user before the host" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-database
   stub_log
 
   run database::parse_url jdbc:mysql://host.example.com:3306
-
   assert_failure
   assert_output --partial "schema is required in URL"
+
+  run database::parse_url "jdbc:mysql://unit:first/second@host.example.com:3306/myschema?p=1"
+  assert_failure
+  assert_output --partial "the URL names a user before the host"
+  refute_output --partial first
+  refute_output --partial second
 }
 
 @test "database::build_url: composes the URL from the tuple and takes each default when a part is empty" {
@@ -165,7 +170,8 @@ fill_liquibase_globals() {
   run database::type_from_url jdbc:postgresql://h:5432/s
 
   assert_failure
-  assert_output --partial "Cannot determine database type for URL: jdbc:postgresql://h:5432/s"
+  assert_output --partial "Cannot determine database type for URL: jdbc:postgresql:"
+  refute_output --partial "h:5432"
 }
 
 @test "database::client_tls_options: words the posture in the client's own options" {
@@ -583,7 +589,7 @@ fill_liquibase_globals() {
   stub_log
   stub_liquibase 0
   fill_liquibase_globals
-  readonly DATABASE_COMPOSED_FROM_TUPLE=true
+  readonly DATABASE_POSTURE_KNOWN=true
   database_tls_mode=verify-full
 
   run database::exec_liquibase
@@ -597,7 +603,7 @@ fill_liquibase_globals() {
   stub_log
   stub_liquibase 7 "Migration failed for changeset unit"
   fill_liquibase_globals
-  readonly DATABASE_COMPOSED_FROM_TUPLE=true
+  readonly DATABASE_POSTURE_KNOWN=true
   database_tls_mode=verify-full
 
   run database::exec_liquibase
@@ -611,7 +617,7 @@ fill_liquibase_globals() {
   stub_log
   stub_liquibase 7 "Connection could not be created to jdbc:unit: client detail"
   fill_liquibase_globals
-  readonly DATABASE_COMPOSED_FROM_TUPLE=true
+  readonly DATABASE_POSTURE_KNOWN=true
   database_tls_mode=verify-full
 
   run database::exec_liquibase
@@ -627,7 +633,7 @@ fill_liquibase_globals() {
   stub_log
   stub_liquibase 7 "Connection could not be created to jdbc:unit: client detail"
   fill_liquibase_globals
-  readonly DATABASE_COMPOSED_FROM_TUPLE=true
+  readonly DATABASE_POSTURE_KNOWN=true
   database_tls_mode=preferred
 
   run database::exec_liquibase
@@ -642,7 +648,7 @@ fill_liquibase_globals() {
   stub_log
   stub_liquibase 7 "Connection could not be created to jdbc:unit: client detail"
   fill_liquibase_globals
-  readonly DATABASE_COMPOSED_FROM_TUPLE=false
+  readonly DATABASE_POSTURE_KNOWN=false
   database_tls_mode=verify-full
 
   run database::exec_liquibase
@@ -651,6 +657,54 @@ fill_liquibase_globals() {
   assert_output --partial "The connection to the database URL failed before any migration ran."
   assert_output --partial "The URL carries its own TLS settings."
   refute_output --partial "HARMONY_DB_TLS_MODE="
+}
+
+@test "database::exec_liquibase: hands Liquibase the password and the URL in its environment and in no argument of env" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-database
+  stub_log
+  stub_liquibase 0
+  fill_liquibase_globals
+  # shellcheck disable=SC2329 # started by database::exec_liquibase
+  env() {
+    printf '%s\n' "$@" >> "${BATS_TEST_TMPDIR}/env.arguments"
+    command env "$@"
+  }
+
+  LIQUIBASE_COMMAND_PASSWORD=inherited-secret LIQUIBASE_COMMAND_URL=jdbc:mysql://inherited.unit.local:3306/other \
+    HARMONY_T_INHERITED=1 run database::exec_liquibase
+
+  assert_success
+  assert_file_contains "${BATS_TEST_TMPDIR}/env.arguments" "^[-]u$"
+  assert_file_contains "${BATS_TEST_TMPDIR}/env.arguments" "^HARMONY_T_INHERITED$"
+  assert_file_not_contains "${BATS_TEST_TMPDIR}/env.arguments" secret
+  assert_file_not_contains "${BATS_TEST_TMPDIR}/env.arguments" jdbc:
+  assert_file_not_contains "${BATS_TEST_TMPDIR}/env.arguments" "^LIQUIBASE_COMMAND_"
+  assert_file_not_contains "${BATS_TEST_TMPDIR}/liquibase.arguments" jdbc:
+  assert_file_not_contains "${BATS_TEST_TMPDIR}/liquibase.environment" "^HARMONY_T_INHERITED="
+  assert_file_contains "${BATS_TEST_TMPDIR}/liquibase.environment" "^LIQUIBASE_COMMAND_PASSWORD=unit-secret$"
+  assert_file_contains "${BATS_TEST_TMPDIR}/liquibase.environment" \
+    "^LIQUIBASE_COMMAND_URL=jdbc:mysql://db.unit.local:3306/unit_schema$"
+}
+
+@test "database::exec_liquibase: prints no password of the URL when the client's failure quotes a URL with two" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-database
+  stub_log
+  stub_liquibase 7 "Connection could not be created to jdbc:unit://h/s?password=*****&trustCertificateKeyStorePassword=second-secret&x=1 with driver unit"
+  fill_liquibase_globals
+  readonly DATABASE_POSTURE_KNOWN=true
+  database_tls_mode=preferred
+
+  run database::exec_liquibase
+  assert_failure 7
+  assert_output --partial "trustCertificateKeyStorePassword=*****&x=1 with driver unit"
+  refute_output --partial second-secret
+
+  database_indent_output=true
+  run database::exec_liquibase
+  assert_failure 7
+  assert_output --partial "    Connection could not be created to"
+  assert_output --partial "trustCertificateKeyStorePassword=*****&x=1 with driver unit"
+  refute_output --partial second-secret
 }
 
 @test "database::main: passes without the second read when the history table is absent" {
@@ -740,26 +794,26 @@ fill_liquibase_globals() {
   assert_success
   assert_output --partial "Running db.changelog.xml under the database TLS posture 'verify-full'"
   expected_url="$(database::build_url mysql db.unit.local 3306 unit_schema verify-full "${ca}")"
-  url_argument="$(grep -e '^--url=' "${BATS_TEST_TMPDIR}/liquibase.arguments")"
-  assert_equal "${url_argument}" "--url=${expected_url}"
+  url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
+  assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${expected_url}"
 
   run main_liquibase --db-type mariadb --db-host db.unit.local --db-port 3306 --db-schema unit_schema \
     --db-tls-mode verify-ca --db-tls-ca-path "${ca}" -- update
   assert_success
   assert_output --partial "Running db.changelog.xml under the database TLS posture 'verify-ca'"
   expected_url="$(database::build_url mariadb db.unit.local 3306 unit_schema verify-ca "${ca}")"
-  url_argument="$(grep -e '^--url=' "${BATS_TEST_TMPDIR}/liquibase.arguments")"
-  assert_equal "${url_argument}" "--url=${expected_url}"
+  url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
+  assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${expected_url}"
 
   run main_liquibase --db-type mysql --db-host db.unit.local --db-port 3306 --db-schema unit_schema -- update
   assert_success
   assert_output --partial "Running db.changelog.xml under the database TLS posture 'verify-full'"
   expected_url="$(database::build_url mysql db.unit.local 3306 unit_schema verify-full "")"
-  url_argument="$(grep -e '^--url=' "${BATS_TEST_TMPDIR}/liquibase.arguments")"
-  assert_equal "${url_argument}" "--url=${expected_url}"
+  url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
+  assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${expected_url}"
 }
 
-@test "database::main: passes the operator's URL to Liquibase as it is and names no posture when a URL is given" {
+@test "database::main: passes the operator's URL to Liquibase as it is and names no posture when a URL is given with no mode" {
   prepare_database_package harmony-ap
   # shellcheck source=components/shared/overlays/common/usr/lib/component/bin/harmony-database
   source "${BATS_TEST_TMPDIR}/harmony-ap/bin/harmony-database"
@@ -773,8 +827,49 @@ fill_liquibase_globals() {
 
   assert_success
   refute_output --partial "under the database TLS posture"
-  url_argument="$(grep -e '^--url=' "${BATS_TEST_TMPDIR}/liquibase.arguments")"
-  assert_equal "${url_argument}" "--url=${operator_url}"
+  url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
+  assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${operator_url}"
+}
+
+@test "database::main: names the posture and gives the remedy on a failed connection when the URL comes with its mode" {
+  prepare_database_package harmony-ap
+  # shellcheck source=components/shared/overlays/common/usr/lib/component/bin/harmony-database
+  source "${BATS_TEST_TMPDIR}/harmony-ap/bin/harmony-database"
+  stub_log
+  stub_db_client_command
+  stub_liquibase 7 "Connection could not be created to jdbc:unit: client detail"
+  declare -A client_answers=([history-table]=0)
+
+  run main_liquibase --db-url jdbc:mysql://db.unit.local:3306/unit_schema --db-tls-mode verify-full -- update
+
+  assert_failure 7
+  assert_output --partial "Running db.changelog.xml under the database TLS posture 'verify-full'"
+  assert_output --partial "The connection check to db.unit.local:3306 under the database TLS posture 'verify-full' failed."
+  assert_output --partial "set HARMONY_DB_TLS_CA_PATH to that CA file"
+  refute_output --partial "The URL carries its own TLS settings."
+}
+
+@test "database::main: takes the URL from HARMONY_DB_URL when no argument gives a URL or a host" {
+  prepare_database_package harmony-ap
+  # shellcheck source=components/shared/overlays/common/usr/lib/component/bin/harmony-database
+  source "${BATS_TEST_TMPDIR}/harmony-ap/bin/harmony-database"
+  stub_log
+  stub_db_client_command
+  stub_liquibase 0
+  declare -A client_answers=([history-table]=0)
+  resolved_url=jdbc:mysql://db.unit.local:3306/unit_schema
+
+  HARMONY_DB_URL="${resolved_url}" run main_liquibase -- update
+  assert_success
+  url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
+  assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${resolved_url}"
+
+  HARMONY_DB_URL=jdbc:mysql://other.unit.local:3306/other_schema \
+    run main_liquibase --db-type mysql --db-host db.unit.local --db-port 3306 --db-schema unit_schema -- update
+  assert_success
+  expected_url="$(database::build_url mysql db.unit.local 3306 unit_schema verify-full "")"
+  url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
+  assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${expected_url}"
 }
 
 @test "database::main: leaves Liquibase its own lock wait when no wait is asked" {

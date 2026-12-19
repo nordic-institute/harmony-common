@@ -567,7 +567,7 @@ run_computes() {
       sourced_comp=1
     fi
 
-    "${fn}"
+    "${fn}" || return 1
   done
 }
 
@@ -943,7 +943,7 @@ run_resolve() {
   load_file_companions
   apply_legacy_compat
   resolve_variable_blocks
-  run_computes || return 1
+  run_computes || exit 1
   run_validate
   refuse_native_conflicts
   apply_translations

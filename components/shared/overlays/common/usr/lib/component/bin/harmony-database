@@ -56,6 +56,8 @@ database::parse_url() {
 
   no_scheme="${url#*://}"
   no_params="${no_scheme%%\?*}"
+  [[ "${no_params}" != *@* ]] \
+    || common::die "database_url parsing error: the URL names a user before the host. Set HARMONY_DB_USER and HARMONY_DB_PASSWORD, or their scheduler counterparts."
   if [[ "${no_params}" == */* ]]; then
     hostport="${no_params%%/*}"
     path="${no_params#*/}"
@@ -124,7 +126,7 @@ database::type_from_url() {
   case "${url}" in
     jdbc:mysql:*)   printf '%s\n' "mysql" ;;
     jdbc:mariadb:*) printf '%s\n' "mariadb" ;;
-    *)              common::die "Cannot determine database type for URL: ${url}" ;;
+    *)              common::die "Cannot determine database type for URL: ${url%%//*}" ;;
   esac
 }
 
@@ -133,7 +135,7 @@ database::driver_from_url() {
   case "${url}" in
     jdbc:mysql:*)   printf '%s\n' "com.mysql.cj.jdbc.Driver" ;;
     jdbc:mariadb:*) printf '%s\n' "org.mariadb.jdbc.Driver" ;;
-    *)              common::die "Cannot determine JDBC driver for URL: ${url}" ;;
+    *)              common::die "Cannot determine JDBC driver for URL: ${url%%//*}" ;;
   esac
 }
 
@@ -342,14 +344,14 @@ database::resolve_connection_details() {
     local parsed_output parsed_host parsed_port parsed_schema
 
     parsed_output="$(database::parse_url "${database_url}")" \
-      || common::die "Failed to parse the database URL: ${database_url}"
+      || common::die "Failed to parse the database URL."
     { read -r parsed_host; read -r parsed_port; read -r parsed_schema; } <<<"${parsed_output}"
 
     database_host="${database_host:-${parsed_host}}"
     database_port="${database_port:-${parsed_port}}"
     database_schema="${database_schema:-${parsed_schema}}"
 
-    common::log DEBUG "Using provided database URL: ${database_url}"
+    common::log DEBUG "Using the provided database URL for host ${parsed_host}"
   elif [[ -n "${database_host:-}" ]]; then
     database::settle_tls_embedded_ca
 
@@ -358,7 +360,7 @@ database::resolve_connection_details() {
 
     common::log DEBUG "Constructed database URL from host, port and schema: ${database_url}"
   else
-    common::die "Missing required database configuration: set DB_URL or DB_HOST"
+    common::die "Missing required database configuration: give --db-url or --db-host, or set HARMONY_DB_URL."
   fi
 
   if [[ -z "${database_driver_class:-}" ]]; then
@@ -546,6 +548,11 @@ database::log_tls_verification_advice() {
   fi
 }
 
+# Liquibase masks the first password parameter of a URL it prints and no other.
+database::mask_url_passwords() {
+  sed -u -E 's/([?&][^=&[:space:]]*password[^=&[:space:]]*=)[^&[:space:]]*/\1*****/gI'
+}
+
 database::exec_liquibase() {
   local classpath
   classpath="$(database::build_liquibase_classpath)"
@@ -555,7 +562,6 @@ database::exec_liquibase() {
     --classpath="${classpath}"
     --search-path="${database_search_path}"
     --changelog-file="${database_changelog_file}"
-    --url="${database_url}"
     --username="${database_user}"
     --show-banner=false
     --analytics-enabled=false
@@ -567,12 +573,20 @@ database::exec_liquibase() {
     args+=(--sql-show-sql-warnings=false)
   fi
 
-  local env_args=(
-    env -i
+  local -a env_args=(env)
+  local record
+  # shellcheck disable=SC2312 # the status of the listing is read by the wait right after
+  while IFS= read -r -d '' record; do
+    case "${record%%=*}" in
+      LIQUIBASE_COMMAND_PASSWORD | LIQUIBASE_COMMAND_URL) ;;
+      *) env_args+=(-u "${record%%=*}") ;;
+    esac
+  done < <(env -0)
+  wait "$!" || return 1
+  env_args+=(
     PATH="${PATH}"
     LC_ALL=C.UTF-8
     JAVA_OPTS=-Dmariadb.logging.fallback=JDK
-    LIQUIBASE_COMMAND_PASSWORD="${database_password}"
   )
   [[ -z "${JAVA_HOME:-}" ]] || env_args+=(JAVA_HOME="${JAVA_HOME}")
 
@@ -583,24 +597,27 @@ database::exec_liquibase() {
 
   local output_file
   output_file="$(mktemp)" || return 1
+  local -x LIQUIBASE_COMMAND_PASSWORD="${database_password}" LIQUIBASE_COMMAND_URL="${database_url}"
   local -a run_status=()
   if [[ "${database_indent_output:-}" == true ]]; then
     if "${env_args[@]}" "${database_liquibase_home}/liquibase" "${args[@]}" \
-      "${database_liquibase_passthrough_args[@]}" 2>&1 | tee "${output_file}" | sed -u 's/^/    /'; then
+      "${database_liquibase_passthrough_args[@]}" 2>&1 \
+      | database::mask_url_passwords | tee "${output_file}" | sed -u 's/^/    /'; then
       run_status=("${PIPESTATUS[@]}")
     else
       run_status=("${PIPESTATUS[@]}")
     fi
   else
     if "${env_args[@]}" "${database_liquibase_home}/liquibase" "${args[@]}" \
-      "${database_liquibase_passthrough_args[@]}" 2>&1 | tee "${output_file}"; then
+      "${database_liquibase_passthrough_args[@]}" 2>&1 \
+      | database::mask_url_passwords | tee "${output_file}"; then
       run_status=("${PIPESTATUS[@]}")
     else
       run_status=("${PIPESTATUS[@]}")
     fi
   fi
   if (( run_status[0] != 0 )) && grep -Fq 'Connection could not be created to' "${output_file}"; then
-    if [[ "${DATABASE_COMPOSED_FROM_TUPLE:-false}" == true ]]; then
+    if [[ "${DATABASE_POSTURE_KNOWN:-false}" == true ]]; then
       common::log ERROR "The connection check to ${database_host}:${database_port} under the database TLS posture '${database_tls_mode}' failed. The client reported:"
       cat "${output_file}" >&2
       if database::tls_mode_verifies "${database_tls_mode}"; then
@@ -626,27 +643,24 @@ database::main() {
 
   case "${database_mode}" in
     wait-for-db)
-      if [[ -z "${database_host:-}" && -n "${database_url:-}" ]]; then
-        local parsed_output parsed_host parsed_port parsed_schema
-        parsed_output="$(database::parse_url "${database_url}")" \
-          || common::die "Failed to parse the database URL: ${database_url}"
-        { read -r parsed_host; read -r parsed_port; read -r parsed_schema; } <<<"${parsed_output}"
-        database_host="${database_host:-${parsed_host}}"
-        database_port="${database_port:-${parsed_port}}"
-        database_schema="${database_schema:-${parsed_schema}}"
-      fi
       database::wait_for_server
       ;;
     liquibase)
       database::resolve_liquibase_defaults
       database::validate_liquibase_prerequisites
+      if [[ -z "${database_url:-}" && -z "${database_host:-}" ]]; then
+        database_url="${HARMONY_DB_URL:-}"
+      fi
+
+      DATABASE_POSTURE_KNOWN=true
+      if [[ -n "${database_url:-}" && -z "${database_tls_mode:-}" ]]; then
+        DATABASE_POSTURE_KNOWN=false
+      fi
+      readonly DATABASE_POSTURE_KNOWN
       database::settle_tls_posture
-      DATABASE_COMPOSED_FROM_TUPLE=false
-      [[ -n "${database_url:-}" ]] || DATABASE_COMPOSED_FROM_TUPLE=true
-      readonly DATABASE_COMPOSED_FROM_TUPLE
       database::resolve_connection_details
 
-      if [[ "${DATABASE_COMPOSED_FROM_TUPLE}" == true ]]; then
+      if [[ "${DATABASE_POSTURE_KNOWN}" == true ]]; then
         common::log INFO "Running ${database_changelog_file} under the database TLS posture '${database_tls_mode}'"
       fi
 
