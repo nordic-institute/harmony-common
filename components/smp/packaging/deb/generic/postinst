@@ -16,10 +16,6 @@ source "/usr/lib/harmony-smp/lib/harmony-deb" || exit 1
 
 trap common::report_errexit ERR
 
-DB_CLIENT="$(common::db_client_command sql)" || exit 1
-DB_ADMIN="$(common::db_client_command admin)" || exit 1
-readonly DB_CLIENT DB_ADMIN
-
 apply_debconf_answers() {
   apply_debconf() {
     local writer="$1" template="$2" key="$3"
@@ -50,6 +46,7 @@ apply_debconf_answers() {
   apply_debconf compare    harmony-smp/database-user     HARMONY_DB_USER
   apply_debconf deb::set_secret harmony-smp/database-password HARMONY_DB_PASSWORD
 
+  deb::read_service_settings "package configuration"
   local db_host
   deb::effective_db_value db_host HARMONY_DB_HOST harmony-smp/database-host
   deb::settle_db_tls_rows "${db_host}"
@@ -67,23 +64,6 @@ restrict_sensitive_conffiles() {
   chmod 0640 "${files[@]}"
 }
 
-deb::setup_local_db_user() {
-  local schema="$1" user="$2" password="$3" client="$4"
-
-  deb::validate_db_identifier "${schema}"
-  deb::validate_db_identifier "${user}"
-
-  local password_escaped
-  password_escaped="$(deb::escape_db_string "${password}")" || return 1
-
-  "${client}" >&2 <<SQL
-CREATE USER IF NOT EXISTS '${user}'@'localhost';
-ALTER USER '${user}'@'localhost' IDENTIFIED BY '${password_escaped}';
-GRANT ALL ON \`${schema}\`.* TO '${user}'@'localhost';
-FLUSH PRIVILEGES;
-SQL
-}
-
 # debconf keeps password answers in cleartext in
 # /var/cache/debconf/passwords.dat until package purge.
 reset_password_answers() {
@@ -91,68 +71,6 @@ reset_password_answers() {
   for template in harmony-smp/adminpassword harmony-smp/database-password; do
     db_reset "${template}"
   done
-}
-
-apply_database() {
-  local is_fresh="$1" is_reconf="${2:-false}"
-
-  deb::refuse_db_tls_payloads_in_dropins HARMONY_DB_TLS_CA_B64
-
-  local db_type db_host db_port db_schema db_user
-  deb::effective_db_value db_type   HARMONY_DB_TYPE   harmony-smp/database-type
-  deb::effective_db_value db_host   HARMONY_DB_HOST   harmony-smp/database-host
-  deb::effective_db_value db_port   HARMONY_DB_PORT   harmony-smp/database-port
-  deb::effective_db_value db_schema HARMONY_DB_SCHEMA harmony-smp/database-schema
-  deb::effective_db_value db_user   HARMONY_DB_USER   harmony-smp/database-user
-
-  local db_tls_mode db_tls_ca_path
-  db_tls_mode="$(deb::config_or_empty HARMONY_DB_TLS_MODE)" || exit 1
-  db_tls_ca_path="$(deb::config_or_empty HARMONY_DB_TLS_CA_PATH)" || exit 1
-
-  if [[ "${is_fresh}" == true ]]; then
-    if [[ "${db_host}" == "localhost" ]]; then
-      local detected_local_type
-      detected_local_type="$(deb::detect_local_db_type "${DB_CLIENT}")" || return 1
-      db_metaget harmony-smp/database-type default
-      deb::record_detected_db_type harmony-smp/database-type HARMONY_DB_TYPE "${detected_local_type}" "${RET:-}"
-      db_type="${detected_local_type}"
-      deb::generate_missing_secret HARMONY_DB_PASSWORD "database"
-    fi
-    deb::collect_admin_answers
-  fi
-
-  local db_password db_password_file
-  deb::get_secret HARMONY_DB_PASSWORD db_password
-  db_password_file="$(deb::credential_file HARMONY_DB_PASSWORD)"
-  [[ -n "${db_password}" ]] \
-    || common::die "HARMONY_DB_PASSWORD is empty. On a remote database the operator must supply it via debconf, preseed, or by writing it into ${db_password_file}."
-
-  if [[ "${is_reconf}" != true ]]; then
-    if [[ "${is_fresh}" == true && "${db_host}" == "localhost" ]]; then
-      deb::setup_local_db "${db_schema}" "${db_user}" "${db_password}" "${db_type}" "${DB_CLIENT}" "${DB_ADMIN}"
-    fi
-
-    deb::wait_for_database "${db_host}" "${db_port}" "${db_user}"
-
-    common::log INFO "Applying database migrations..."
-
-    if ! HARMONY_DB_PASSWORD="${db_password}" \
-    harmony-database \
-      --mode liquibase \
-      --stage "${COMMON_STAGE}" \
-      --indent-output \
-      --db-type "${db_type}" \
-      --db-host "${db_host}" \
-      --db-port "${db_port}" \
-      --db-schema "${db_schema}" \
-      --db-user "${db_user}" \
-      --db-tls-mode "${db_tls_mode}" \
-      --db-tls-ca-path "${db_tls_ca_path}" \
-      -- update >&2; then
-      common::log ERROR "The database migration failed. Correct the cause named above, then run dpkg --configure -a."
-      exit 1
-    fi
-  fi
 }
 
 configure_package() {
@@ -194,7 +112,7 @@ configure_package() {
   restrict_sensitive_conffiles
 
   if [[ "${migration_pending}" == false ]]; then
-    apply_database "${is_fresh}" "${is_reconf}"
+    deb::apply_database "${is_fresh}" "${is_reconf}"
   fi
 
   reset_password_answers

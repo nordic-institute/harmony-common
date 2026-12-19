@@ -3,10 +3,9 @@ Type: note
 Description: Reconfiguration notice
   Reconfiguration updates connection parameters and service settings.
   .
-  Database: if you change connection parameters for either the main
-  Access Point database or the scheduler database, ensure the target
-  database is properly set up. The package will not create schemas
-  or run migrations during reconfiguration.
+  Database: if you change the connection parameters of the database,
+  ensure the target database is properly set up. The package will not
+  create schemas or run migrations during reconfiguration.
 
 Template: harmony-ap/adminuser
 Type: string
@@ -104,64 +103,3 @@ Description: Database user password
   database a value must be supplied: the installer cannot create the
   database user on a server it does not control, so a generated random
   could not match the remote configuration.
-
-Template: harmony-ap/scheduler-separate-db
-Type: boolean
-Default: false
-Description: Use a separate database for the scheduler?
-  Advanced. Routes the scheduler tables to a database distinct from
-  the main Access Point database. Most deployments keep both schemas
-  in the same database. Enabling this requires supplying the
-  scheduler database connection details that follow.
-
-Template: harmony-ap/scheduler-database-host
-Type: string
-Default: localhost
-Description: Scheduler database host
-  Use localhost for a database running on this machine. A local
-  schema and user will be provisioned alongside the Access Point
-  database during a fresh installation.
-
-Template: harmony-ap/scheduler-database-type
-Type: select
-Choices: mysql, mariadb
-Default: mysql
-Description: Scheduler database server type
-  Both MySQL 8.x and MariaDB 10.6+ are supported. On a fresh installation
-  against a local scheduler database, the installer reads this from the
-  server it provisions on. A reconfiguration applies the value selected
-  here.
-
-Template: harmony-ap/scheduler-database-port
-Type: string
-Default: 3306
-Description: Scheduler database port
-  Must match database configuration.
-
-Template: harmony-ap/scheduler-database-schema
-Type: string
-Default: harmony_ap_scheduler
-Description: Scheduler database schema name
-  When using a remote database, the schema must exist.
-
-Template: harmony-ap/scheduler-database-user
-Type: string
-Default: harmony_ap_scheduler
-Description: Scheduler database user name
-  Set this to the Access Point database user to share the AP
-  database identity (one identity per password): the scheduler then
-  runs as the AP user against the scheduler schema, and the AP
-  password is reused automatically. Use a distinct value to isolate
-  the scheduler with its own database user. On a remote database
-  that user must already exist with rights on the scheduler schema.
-
-Template: harmony-ap/scheduler-database-password
-Type: password
-Description: Scheduler database user password
-  Leave blank to keep the existing password. When the scheduler user
-  matches the Access Point database user on the same host (same
-  database identity), blank inherits the AP password automatically.
-  With a distinct scheduler user, blank generates a random password
-  on a fresh installation against a local database. On a remote
-  database, or for any upgrade or reconfiguration, a value must be
-  supplied.

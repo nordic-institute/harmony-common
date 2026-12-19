@@ -132,7 +132,6 @@ read_dropin_value() {
   printf '%s' "${value}"
 }
 
-# Keep in sync with harmony-deb:deb::get_dropin
 get_dropin() {
   local key="$1"
 
@@ -184,12 +183,10 @@ get_secret() {
   ref_config_get_secret_out="${ref_config_get_secret_raw}"
 }
 
-# Keep in sync with harmony-deb:deb::get_config
 get_config() {
   get_dropin "$1"
 }
 
-# Keep in sync with harmony-deb:deb::config_or_empty
 config_or_empty() {
   local value
   if value="$(get_config "$1")"; then

@@ -114,32 +114,13 @@ deb::refuse_base64_payloads() {
     channel="$(deb::base64_payload_channel "${name}")" || return 1
     refusals+=("${name} is set: ${channel} instead.")
   done
-
-  deb::refuse_listed_base64_payloads "${refusals[@]}"
-}
-
-deb::refuse_listed_base64_payloads() {
-  (( $# > 0 )) || return 0
+  (( ${#refusals[@]} > 0 )) || return 0
 
   local refusal
-  for refusal in "$@"; do
+  for refusal in "${refusals[@]}"; do
     common::log ERROR "${refusal}"
   done
   common::die "Base64 payload variables are a container image channel and this package cannot decode them. Clear the variables listed above and use the channel named beside each one."
-}
-
-deb::refuse_db_tls_payloads_in_dropins() {
-  local refusals=() name value
-  for name in "$@"; do
-    if value="$(deb::get_config "${name}")"; then
-      [[ -n "${value}" ]] || continue
-      refusals+=("${name} is set: $(deb::db_tls_payload_channel "${name}") instead.")
-    else
-      (( $? == 1 )) || deb::die_on_unreadable_dropin
-    fi
-  done
-
-  deb::refuse_listed_base64_payloads "${refusals[@]}"
 }
 
 deb::db_tls_payload_channel() {
@@ -175,17 +156,18 @@ deb::detect_local_db_type() {
 }
 
 deb::record_detected_db_type() {
-  local template="$1" key="$2" detected="$3" fallback="$4"
+  local detected="$1" template="${DEB_PACKAGE}/database-type"
   local answered seen
-  db_get "${template}"
+  db_get "${template}" || return 1
   answered="${RET:-}"
-  db_fget "${template}" seen
+  db_fget "${template}" seen || return 1
   seen="${RET:-false}"
   if [[ "${seen}" == true && "${answered}" != "${detected}" ]]; then
-    common::log WARN "The ${key} answer '${answered}' does not match the local database server, which is ${detected}. The installer records '${detected}' in its package-generated configuration. A later operator drop-in remains final."
+    common::log WARN "The HARMONY_DB_TYPE answer '${answered}' does not match the local database server, which is ${detected}. The installer records '${detected}' in its package-generated configuration. A later operator drop-in remains final."
   fi
-  db_set "${template}" "${detected}"
-  deb::dropin_if_differs "${key}" "${detected}" "${fallback}"
+  db_set "${template}" "${detected}" || return 1
+  db_metaget "${template}" default || return 1
+  deb::dropin_if_differs HARMONY_DB_TYPE "${detected}" "${RET:-}"
 }
 
 deb::validate_db_identifier() {
@@ -271,6 +253,23 @@ SQL
   fi
 }
 
+deb::setup_local_db_user() {
+  local schema="$1" user="$2" password="$3" client="$4"
+
+  deb::validate_db_identifier "${schema}"
+  deb::validate_db_identifier "${user}"
+
+  local password_escaped
+  password_escaped="$(deb::escape_db_string "${password}")" || return 1
+
+  "${client}" >&2 <<SQL
+CREATE USER IF NOT EXISTS '${user}'@'localhost';
+ALTER USER '${user}'@'localhost' IDENTIFIED BY '${password_escaped}';
+GRANT ALL ON \`${schema}\`.* TO '${user}'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+}
+
 deb::setup_local_db() {
   local schema="$1" user="$2" password="$3" engine="$4" client="$5" admin="$6"
 
@@ -278,17 +277,6 @@ deb::setup_local_db() {
   deb::load_local_db_tzinfo "${engine}" "${client}" "${admin}" || return 1
   deb::create_local_db_schema "${schema}" "${client}" || return 1
   deb::setup_local_db_user "${schema}" "${user}" "${password}" "${client}"
-}
-
-deb::wait_for_database() {
-  local host="$1" port="$2" user="$3"
-
-  harmony-database \
-    --mode wait-for-db \
-    --stage "${COMMON_STAGE}" \
-    --db-host "${host}" \
-    --db-port "${port}" \
-    --db-user "${user}"
 }
 
 deb::prepare_file() {
@@ -418,26 +406,6 @@ deb::read_dropin_value() {
   printf '%s' "${value}"
 }
 
-# Files apply in lexicographic order and the last assignment wins, an empty one
-# included, systemd's own merge rule.
-deb::get_dropin() {
-  local key="$1"
-
-  local file file_value value="" found=1
-  for file in "${DEB_DROPIN_CONFIGS_DIR}"/*.conf; do
-    [[ -e "${file}" ]] || continue
-    if file_value="$(deb::read_dropin_value "${file}" "${key}")"; then
-      value="${file_value}"
-      found=0
-    else
-      (( $? == 1 )) || return 2
-    fi
-  done
-
-  printf '%s' "${value}"
-  return "${found}"
-}
-
 deb::die_on_unreadable_dropin() {
   common::die "Refusing to continue: an Environment= line of the drop-ins could not be read (see above)."
 }
@@ -511,12 +479,6 @@ deb::set_secret() {
   deb::prepare_file "${file}" "root:${DEB_PACKAGE}" 0640 027 "${value}"
 }
 
-deb::clear_secret() {
-  local file
-  file="$(deb::credential_file "$1")"
-  rm -f "${file}"
-}
-
 deb::derive_floor_pointers() {
   local -n ref_deb_derive_floor_pointers_published="$1"
   ref_deb_derive_floor_pointers_published=()
@@ -541,7 +503,7 @@ deb::generate_missing_secret() {
 
   local value
   value="$(deb::generate_password)" || common::die "Password generation failed. [key=${key}]"
-  deb::set_secret "${key}" "${value}"
+  deb::set_secret "${key}" "${value}" || return 1
   common::log INFO "Generated ${label} password."
 }
 
@@ -596,32 +558,81 @@ deb::collect_admin_answers() {
   common::log INFO "  After noting them down, delete the file for security: rm ${cred_file}"
 }
 
+declare -A deb_unit_settings=()
+
+deb::read_service_settings() {
+  local operation="$1"
+  deb::require_readable_unit "${operation}"
+  deb::unit_environment deb_unit_settings "${operation}"
+}
+
 deb::get_config() {
-  deb::get_dropin "$1"
+  [[ -n "${deb_unit_settings[$1]+set}" ]] || return 1
+  printf '%s' "${deb_unit_settings[$1]}"
 }
 
 deb::config_or_empty() {
-  local value
-  if value="$(deb::get_config "$1")"; then
-    printf '%s' "${value}"
-  else
-    (( $? == 1 )) || deb::die_on_unreadable_dropin
-  fi
+  deb::get_config "$1" || true
 }
 
 # db_metaget runs at statement level, never inside a command substitution, so
 # the confmodule protocol stays well-ordered.
 deb::effective_db_value() {
   local -n ref_deb_effective_db_value_out="$1"
-  local ref_deb_effective_db_value_key="$2" ref_deb_effective_db_value_template="$3" ref_deb_effective_db_value_rc=0
-  ref_deb_effective_db_value_out="$(deb::get_config "${ref_deb_effective_db_value_key}")" || ref_deb_effective_db_value_rc=$?
-  if (( ref_deb_effective_db_value_rc == 1 )); then
+  local ref_deb_effective_db_value_key="$2" ref_deb_effective_db_value_template="$3"
+  if ! ref_deb_effective_db_value_out="$(deb::get_config "${ref_deb_effective_db_value_key}")"; then
     db_metaget "${ref_deb_effective_db_value_template}" default || return 1
     # shellcheck disable=SC2034 # writes through the nameref into the caller-owned output
     ref_deb_effective_db_value_out="${RET:-}"
-  elif (( ref_deb_effective_db_value_rc != 0 )); then
-    deb::die_on_unreadable_dropin
   fi
+}
+
+deb::declared_setting() {
+  local name
+  for name in "$@"; do
+    [[ -n "${deb_unit_settings[${name}]+set}" ]] || continue
+    [[ "${name}" != *_URL || -n "${deb_unit_settings[${name}]}" ]] || continue
+    printf '%s' "${name}"
+    return 0
+  done
+  return 1
+}
+
+deb::provision_local_database() {
+  local host declared
+  deb::effective_db_value host HARMONY_DB_HOST "${DEB_PACKAGE}/database-host" || return 1
+  [[ "${host}" == localhost ]] || return 0
+  if declared="$(deb::declared_setting HARMONY_DB_URL HARMONY_DB_PASSWORD HARMONY_DB_PASSWORD_FILE)"; then
+    common::log INFO "The service's settings declare ${declared}, so the installer creates no database on this host. The schema and the user the service takes must exist."
+    return 0
+  fi
+
+  local schema user password engine client admin
+  deb::effective_db_value schema HARMONY_DB_SCHEMA "${DEB_PACKAGE}/database-schema" || return 1
+  deb::effective_db_value user HARMONY_DB_USER "${DEB_PACKAGE}/database-user" || return 1
+  client="$(common::db_client_command sql)" || return 1
+  admin="$(common::db_client_command admin)" || return 1
+  engine="$(deb::detect_local_db_type "${client}")" || return 1
+  deb::record_detected_db_type "${engine}" || return 1
+  deb::generate_missing_secret HARMONY_DB_PASSWORD database || return 1
+  deb::get_secret HARMONY_DB_PASSWORD password
+  deb::setup_local_db "${schema}" "${user}" "${password}" "${engine}" "${client}" "${admin}"
+}
+
+deb::apply_database() {
+  local is_fresh="$1" is_reconfiguration="$2"
+
+  if [[ "${is_reconfiguration}" == true ]]; then
+    common::log INFO "Reconfiguration does not provision or migrate databases. After preparing a new one, run sudo ${COMMON_PKG_DIR}/bin/harmony-update-database and restart the service."
+    return 0
+  fi
+  if [[ "${is_fresh}" == true ]]; then
+    deb::provision_local_database || return 1
+    deb::collect_admin_answers || return 1
+  fi
+
+  harmony-update-database </dev/null >&2 3>&- \
+    || common::die "The database migration failed. Its cause is named above, or where HARMONY_LOG_SHELL_OUTPUT sends the service's shell log. Correct it, then run dpkg --configure -a."
 }
 
 deb::settle_db_tls_rows() {
@@ -847,41 +858,60 @@ deb::decode_systemd_environment_list() {
   done
 }
 
+deb::require_readable_unit() {
+  local operation="$1" load_state
+  systemctl daemon-reload \
+    || common::die "systemd could not reload its units, so the settings of the ${DEB_PACKAGE} service cannot be read."
+  load_state="$(systemctl show -p LoadState --value "${DEB_PACKAGE}.service")" || load_state=""
+  [[ "${load_state}" == loaded ]] \
+    || common::die "systemd does not report the ${DEB_PACKAGE} unit as loaded (LoadState=${load_state:-unknown}), so the settings of the service cannot be read."
+  deb::refuse_unreproduced_environment_channels "${operation}"
+}
+
 # systemd delivers the manager's own block first, the unit's Environment= over
 # it, then the names UnsetEnvironment= removes.
-deb::compose_service_environment() {
-  local ref_deb_compose_service_environment_floor_pointers_name="$1" ref_deb_compose_service_environment_operation="$2"
-  local ref_deb_compose_service_environment_manager_list ref_deb_compose_service_environment_unit_list ref_deb_compose_service_environment_unset_list
-  ref_deb_compose_service_environment_manager_list="$(systemctl show -p Environment --value)"
-  ref_deb_compose_service_environment_unit_list="$(systemctl show -p Environment --value "${DEB_PACKAGE}.service")"
-  ref_deb_compose_service_environment_unset_list="$(systemctl show -p UnsetEnvironment --value "${DEB_PACKAGE}.service")"
+deb::unit_environment() {
+  local -n ref_deb_unit_environment_map="$1"
+  local ref_deb_unit_environment_operation="$2"
+  local ref_deb_unit_environment_manager_list ref_deb_unit_environment_unit_list ref_deb_unit_environment_unset_list
+  ref_deb_unit_environment_manager_list="$(systemctl show -p Environment --value)"
+  ref_deb_unit_environment_unit_list="$(systemctl show -p Environment --value "${DEB_PACKAGE}.service")"
+  ref_deb_unit_environment_unset_list="$(systemctl show -p UnsetEnvironment --value "${DEB_PACKAGE}.service")"
 
-  local -a ref_deb_compose_service_environment_manager_entries=() ref_deb_compose_service_environment_unit_entries=() ref_deb_compose_service_environment_unset_entries=()
-  deb::decode_systemd_environment_list "${ref_deb_compose_service_environment_manager_list}" ref_deb_compose_service_environment_manager_entries "${ref_deb_compose_service_environment_operation}"
-  deb::decode_systemd_environment_list "${ref_deb_compose_service_environment_unit_list}" ref_deb_compose_service_environment_unit_entries "${ref_deb_compose_service_environment_operation}"
-  deb::decode_systemd_environment_list "${ref_deb_compose_service_environment_unset_list}" ref_deb_compose_service_environment_unset_entries "${ref_deb_compose_service_environment_operation}"
+  local -a ref_deb_unit_environment_manager_entries=() ref_deb_unit_environment_unit_entries=() ref_deb_unit_environment_unset_entries=()
+  deb::decode_systemd_environment_list "${ref_deb_unit_environment_manager_list}" ref_deb_unit_environment_manager_entries "${ref_deb_unit_environment_operation}"
+  deb::decode_systemd_environment_list "${ref_deb_unit_environment_unit_list}" ref_deb_unit_environment_unit_entries "${ref_deb_unit_environment_operation}"
+  deb::decode_systemd_environment_list "${ref_deb_unit_environment_unset_list}" ref_deb_unit_environment_unset_entries "${ref_deb_unit_environment_operation}"
 
-  local -A ref_deb_compose_service_environment_composed=()
-  local ref_deb_compose_service_environment_entry ref_deb_compose_service_environment_name
-  for ref_deb_compose_service_environment_entry in "${ref_deb_compose_service_environment_manager_entries[@]}" "${ref_deb_compose_service_environment_unit_entries[@]}"; do
-    ref_deb_compose_service_environment_composed["${ref_deb_compose_service_environment_entry%%=*}"]="${ref_deb_compose_service_environment_entry#*=}"
-  done
-  for ref_deb_compose_service_environment_name in "${!ref_deb_compose_service_environment_composed[@]}"; do
-    export "${ref_deb_compose_service_environment_name}=${ref_deb_compose_service_environment_composed[${ref_deb_compose_service_environment_name}]}"
+  ref_deb_unit_environment_map=()
+  local ref_deb_unit_environment_entry ref_deb_unit_environment_name
+  for ref_deb_unit_environment_entry in "${ref_deb_unit_environment_manager_entries[@]}" "${ref_deb_unit_environment_unit_entries[@]}"; do
+    ref_deb_unit_environment_map["${ref_deb_unit_environment_entry%%=*}"]="${ref_deb_unit_environment_entry#*=}"
   done
 
-  for ref_deb_compose_service_environment_entry in "${ref_deb_compose_service_environment_unset_entries[@]}"; do
-    ref_deb_compose_service_environment_name="${ref_deb_compose_service_environment_entry%%=*}"
-    if [[ "${ref_deb_compose_service_environment_entry}" == *=* && "${!ref_deb_compose_service_environment_name-}" != "${ref_deb_compose_service_environment_entry#*=}" ]]; then
+  for ref_deb_unit_environment_entry in "${ref_deb_unit_environment_unset_entries[@]}"; do
+    ref_deb_unit_environment_name="${ref_deb_unit_environment_entry%%=*}"
+    if [[ "${ref_deb_unit_environment_entry}" == *=* && "${ref_deb_unit_environment_map[${ref_deb_unit_environment_name}]-}" != "${ref_deb_unit_environment_entry#*=}" ]]; then
       continue
     fi
-    unset "${ref_deb_compose_service_environment_name}"
+    unset "ref_deb_unit_environment_map[${ref_deb_unit_environment_name}]"
+  done
+}
+
+deb::compose_service_environment() {
+  local ref_deb_compose_service_environment_floor_pointers_name="$1" ref_deb_compose_service_environment_operation="$2"
+  local -A ref_deb_compose_service_environment_composed=()
+  deb::unit_environment ref_deb_compose_service_environment_composed "${ref_deb_compose_service_environment_operation}"
+
+  local ref_deb_compose_service_environment_name
+  for ref_deb_compose_service_environment_name in "${!ref_deb_compose_service_environment_composed[@]}"; do
+    export "${ref_deb_compose_service_environment_name}=${ref_deb_compose_service_environment_composed[${ref_deb_compose_service_environment_name}]}"
   done
 
   export LC_ALL=C.UTF-8
 
   # No empty element reaches PATH, where it would name the working directory.
-  local ref_deb_compose_service_environment_service_path="${PATH-}"
+  local ref_deb_compose_service_environment_service_path="${ref_deb_compose_service_environment_composed[PATH]-}"
   [[ -n "${ref_deb_compose_service_environment_service_path}" ]] \
     || ref_deb_compose_service_environment_service_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   export PATH="${COMMON_PKG_DIR}/bin:${ref_deb_compose_service_environment_service_path}"

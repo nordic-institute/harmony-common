@@ -16,10 +16,6 @@ source "/usr/lib/harmony-ap/lib/harmony-deb" || exit 1
 
 trap common::report_errexit ERR
 
-DB_CLIENT="$(common::db_client_command sql)" || exit 1
-DB_ADMIN="$(common::db_client_command admin)" || exit 1
-readonly DB_CLIENT DB_ADMIN
-
 apply_debconf_answers() {
   apply_debconf() {
     local writer="$1" template="$2" key="$3"
@@ -52,24 +48,7 @@ apply_debconf_answers() {
   apply_debconf compare    harmony-ap/database-user     HARMONY_DB_USER
   apply_debconf deb::set_secret harmony-ap/database-password HARMONY_DB_PASSWORD
 
-  db_get harmony-ap/scheduler-separate-db
-  if [[ "${RET:-false}" == true ]]; then
-    apply_debconf deb::set_dropin harmony-ap/scheduler-database-type     HARMONY_SCHEDULER_DB_TYPE
-    apply_debconf deb::set_dropin harmony-ap/scheduler-database-host     HARMONY_SCHEDULER_DB_HOST
-    apply_debconf deb::set_dropin harmony-ap/scheduler-database-port     HARMONY_SCHEDULER_DB_PORT
-    apply_debconf deb::set_dropin harmony-ap/scheduler-database-schema   HARMONY_SCHEDULER_DB_SCHEMA
-    apply_debconf deb::set_dropin harmony-ap/scheduler-database-user     HARMONY_SCHEDULER_DB_USER
-    apply_debconf deb::set_secret harmony-ap/scheduler-database-password HARMONY_SCHEDULER_DB_PASSWORD
-  else
-    local sched_key
-    for sched_key in HARMONY_SCHEDULER_DB_TYPE HARMONY_SCHEDULER_DB_HOST \
-                     HARMONY_SCHEDULER_DB_PORT HARMONY_SCHEDULER_DB_SCHEMA \
-                     HARMONY_SCHEDULER_DB_USER; do
-      deb::clear_dropin "${sched_key}"
-    done
-    deb::clear_secret HARMONY_SCHEDULER_DB_PASSWORD
-  fi
-
+  deb::read_service_settings "package configuration"
   local db_host
   deb::effective_db_value db_host HARMONY_DB_HOST harmony-ap/database-host
   deb::settle_db_tls_rows "${db_host}" HARMONY_SCHEDULER_DB_HOST HARMONY_SCHEDULER_DB_URL HARMONY_SCHEDULER_DB_TLS_MODE
@@ -97,220 +76,13 @@ link_default_policies() {
   find "${dest}" -type f ! -type l -exec chmod 0640 {} +
 }
 
-grant_local_db_schema() {
-  local schema="$1" user="$2" client="$3"
-
-  deb::validate_db_identifier "${schema}"
-  deb::validate_db_identifier "${user}"
-
-  "${client}" >&2 <<SQL
-GRANT ALL ON \`${schema}\`.* TO '${user}'@'localhost';
-FLUSH PRIVILEGES;
-SQL
-}
-
-deb::setup_local_db_user() {
-  local schema="$1" user="$2" password="$3" client="$4"
-
-  deb::validate_db_identifier "${user}"
-
-  local password_escaped
-  password_escaped="$(deb::escape_db_string "${password}")" || return 1
-
-  "${client}" >&2 <<SQL || return 1
-CREATE USER IF NOT EXISTS '${user}'@'localhost';
-ALTER USER '${user}'@'localhost' IDENTIFIED BY '${password_escaped}';
-SQL
-
-  grant_local_db_schema "${schema}" "${user}" "${client}"
-}
-
 # debconf keeps password answers in cleartext in
 # /var/cache/debconf/passwords.dat until package purge.
 reset_password_answers() {
   local template
-  for template in harmony-ap/adminpassword harmony-ap/database-password \
-                  harmony-ap/scheduler-database-password; do
+  for template in harmony-ap/adminpassword harmony-ap/database-password; do
     db_reset "${template}"
   done
-}
-
-apply_database() {
-  local is_fresh="$1" is_reconf="${2:-false}"
-
-  deb::refuse_db_tls_payloads_in_dropins HARMONY_DB_TLS_CA_B64 HARMONY_SCHEDULER_DB_TLS_CA_B64
-
-  local db_type db_host db_port db_schema db_user
-  deb::effective_db_value db_type   HARMONY_DB_TYPE   harmony-ap/database-type
-  deb::effective_db_value db_host   HARMONY_DB_HOST   harmony-ap/database-host
-  deb::effective_db_value db_port   HARMONY_DB_PORT   harmony-ap/database-port
-  deb::effective_db_value db_schema HARMONY_DB_SCHEMA harmony-ap/database-schema
-  deb::effective_db_value db_user   HARMONY_DB_USER   harmony-ap/database-user
-
-  local db_tls_mode db_tls_ca_path
-  db_tls_mode="$(deb::config_or_empty HARMONY_DB_TLS_MODE)" || exit 1
-  db_tls_ca_path="$(deb::config_or_empty HARMONY_DB_TLS_CA_PATH)" || exit 1
-
-  local sched_split=false
-  local sched_same_identity=false
-  local sched_type="" sched_host="" sched_port="" sched_schema="" sched_user=""
-  local sched_tls_mode="" sched_tls_ca_path="" sched_password=""
-
-  sched_tls_mode="$(deb::config_or_empty HARMONY_SCHEDULER_DB_TLS_MODE)" || exit 1
-  sched_tls_ca_path="$(deb::config_or_empty HARMONY_SCHEDULER_DB_TLS_CA_PATH)" || exit 1
-  [[ -n "${sched_tls_mode}" ]] || sched_tls_mode="${db_tls_mode}"
-  [[ -n "${sched_tls_ca_path}" ]] || sched_tls_ca_path="${db_tls_ca_path}"
-
-  local configured_sched_host
-  configured_sched_host="$(deb::config_or_empty HARMONY_SCHEDULER_DB_HOST)" || exit 1
-  if [[ -n "${configured_sched_host}" ]]; then
-    sched_split=true
-    sched_type="$(deb::config_or_empty HARMONY_SCHEDULER_DB_TYPE)" || exit 1
-    sched_host="$(deb::config_or_empty HARMONY_SCHEDULER_DB_HOST)" || exit 1
-    sched_port="$(deb::config_or_empty HARMONY_SCHEDULER_DB_PORT)" || exit 1
-    sched_schema="$(deb::config_or_empty HARMONY_SCHEDULER_DB_SCHEMA)" || exit 1
-    sched_user="$(deb::config_or_empty HARMONY_SCHEDULER_DB_USER)" || exit 1
-  fi
-
-  if [[ "${is_fresh}" == true ]]; then
-    local detected_local_type=""
-    if [[ "${db_host}" == "localhost" ]] \
-       || [[ "${sched_split}" == true && "${sched_host}" == "localhost" ]]; then
-      detected_local_type="$(deb::detect_local_db_type "${DB_CLIENT}")" || return 1
-    fi
-    if [[ "${db_host}" == "localhost" ]]; then
-      db_metaget harmony-ap/database-type default
-      deb::record_detected_db_type harmony-ap/database-type HARMONY_DB_TYPE "${detected_local_type}" "${RET:-}"
-      db_type="${detected_local_type}"
-      deb::generate_missing_secret HARMONY_DB_PASSWORD "database"
-    fi
-    if [[ "${sched_split}" == true && "${sched_host}" == "localhost" ]]; then
-      deb::record_detected_db_type harmony-ap/scheduler-database-type HARMONY_SCHEDULER_DB_TYPE \
-        "${detected_local_type}" "${db_type}"
-      sched_type="${detected_local_type}"
-    fi
-    deb::collect_admin_answers
-  fi
-
-  local db_password db_password_file
-  deb::get_secret HARMONY_DB_PASSWORD db_password
-  db_password_file="$(deb::credential_file HARMONY_DB_PASSWORD)"
-  [[ -n "${db_password}" ]] \
-    || common::die "HARMONY_DB_PASSWORD is empty. On a remote database the operator must supply it via debconf, preseed, or by writing it into ${db_password_file}."
-
-  if [[ "${sched_split}" == true ]]; then
-    : "${sched_type:=${db_type}}"
-    : "${sched_port:=${db_port}}"
-    : "${sched_schema:=${db_schema}}"
-    : "${sched_user:=${db_user}}"
-
-    [[ "${sched_user}" == "${db_user}" && "${sched_host}" == "${db_host}" ]] \
-      && sched_same_identity=true
-
-    local sched_password_file
-    sched_password_file="$(deb::credential_file HARMONY_SCHEDULER_DB_PASSWORD)"
-    if [[ "${sched_same_identity}" == true ]]; then
-      local pinned_sched_password
-      deb::get_secret HARMONY_SCHEDULER_DB_PASSWORD pinned_sched_password
-      if [[ -n "${pinned_sched_password}" && "${pinned_sched_password}" != "${db_password}" ]]; then
-        common::die "HARMONY_SCHEDULER_DB_PASSWORD does not match the AP database password. The scheduler shares the AP database identity '${sched_user}'@'${sched_host}', and a single identity cannot hold two passwords. Either clear the scheduler password, both its debconf answer and ${sched_password_file}, so Harmony inherits the AP password, or use a distinct user or host for the scheduler."
-      fi
-      sched_password="${db_password}"
-    else
-      if [[ "${is_fresh}" == true && "${sched_host}" == "localhost" ]]; then
-        deb::generate_missing_secret HARMONY_SCHEDULER_DB_PASSWORD "scheduler database"
-      fi
-      deb::get_secret HARMONY_SCHEDULER_DB_PASSWORD sched_password
-      [[ -n "${sched_password}" ]] \
-        || common::die "HARMONY_SCHEDULER_DB_PASSWORD is empty. The scheduler runs against database identity '${sched_user}'@'${sched_host}' which differs from the AP identity. Set it via debconf, preseed, or by writing it into ${sched_password_file}."
-    fi
-
-  fi
-
-  if [[ "${is_reconf}" == true && "${sched_split}" == true ]]; then
-    local sched_command
-    printf -v sched_command '%q ' \
-      /usr/lib/harmony-ap/bin/harmony-database \
-      --mode liquibase \
-      --stage harmony-ap \
-      --db-type "${sched_type}" \
-      --db-host "${sched_host}" \
-      --db-port "${sched_port}" \
-      --db-schema "${sched_schema}" \
-      --db-user "${sched_user}" \
-      --db-tls-mode "${sched_tls_mode}" \
-      --db-tls-ca-path "${sched_tls_ca_path}" \
-      --changelog-file db.changelog-scheduler.xml \
-      -- update
-    common::log INFO "Reconfiguration does not provision databases. If the scheduler database is not provisioned yet:"
-    common::log INFO "  1. Create schema '${sched_schema}' with access for '${sched_user}'@'${sched_host}'."
-    common::log INFO "  2. Run the scheduler migration (supply the scheduler database password in HARMONY_DB_PASSWORD):"
-    common::log INFO "     HARMONY_DB_PASSWORD='...' ${sched_command% }"
-    common::log INFO "  3. Restart the service: systemctl restart harmony-ap"
-  fi
-
-  if [[ "${is_reconf}" != true ]]; then
-    if [[ "${is_fresh}" == true && "${db_host}" == "localhost" ]]; then
-      deb::setup_local_db "${db_schema}" "${db_user}" "${db_password}" "${db_type}" "${DB_CLIENT}" "${DB_ADMIN}"
-    fi
-    if [[ "${is_fresh}" == true && "${sched_split}" == true \
-       && "${sched_host}" == "localhost" ]]; then
-      if [[ "${sched_same_identity}" == true ]]; then
-        deb::create_local_db_schema "${sched_schema}" "${DB_CLIENT}"
-        grant_local_db_schema "${sched_schema}" "${sched_user}" "${DB_CLIENT}"
-      else
-        deb::setup_local_db "${sched_schema}" "${sched_user}" "${sched_password}" "${sched_type}" "${DB_CLIENT}" "${DB_ADMIN}"
-      fi
-    fi
-
-    deb::wait_for_database "${db_host}" "${db_port}" "${db_user}"
-    if [[ "${sched_split}" == true ]] \
-       && [[ "${sched_host}:${sched_port}:${sched_schema}" != "${db_host}:${db_port}:${db_schema}" ]]; then
-      deb::wait_for_database "${sched_host}" "${sched_port}" "${sched_user}"
-    fi
-
-    common::log INFO "Applying database migrations..."
-
-    if ! HARMONY_DB_PASSWORD="${db_password}" \
-    harmony-database \
-      --mode liquibase \
-      --stage "${COMMON_STAGE}" \
-      --indent-output \
-      --db-type "${db_type}" \
-      --db-host "${db_host}" \
-      --db-port "${db_port}" \
-      --db-schema "${db_schema}" \
-      --db-user "${db_user}" \
-      --db-tls-mode "${db_tls_mode}" \
-      --db-tls-ca-path "${db_tls_ca_path}" \
-      -- update >&2; then
-      common::log ERROR "The database migration failed. Correct the cause named above, then run dpkg --configure -a."
-      exit 1
-    fi
-
-    local sched_run_type="${sched_type:-${db_type}}"
-    local sched_run_host="${sched_host:-${db_host}}"
-    local sched_run_port="${sched_port:-${db_port}}"
-    local sched_run_schema="${sched_schema:-${db_schema}}"
-    local sched_run_user="${sched_user:-${db_user}}"
-    local sched_run_tls_mode="${sched_tls_mode}"
-    local sched_run_tls_ca_path="${sched_tls_ca_path}"
-    local sched_run_password="${sched_password:-${db_password}}"
-    HARMONY_DB_PASSWORD="${sched_run_password}" \
-    harmony-database \
-      --mode liquibase \
-      --stage "${COMMON_STAGE}" \
-      --indent-output \
-      --db-type "${sched_run_type}" \
-      --db-host "${sched_run_host}" \
-      --db-port "${sched_run_port}" \
-      --db-schema "${sched_run_schema}" \
-      --db-user "${sched_run_user}" \
-      --db-tls-mode "${sched_run_tls_mode}" \
-      --db-tls-ca-path "${sched_run_tls_ca_path}" \
-      --changelog-file db.changelog-scheduler.xml \
-      -- update >&2
-  fi
 }
 
 configure_package() {
@@ -354,7 +126,7 @@ configure_package() {
   link_default_policies
 
   if [[ "${migration_pending}" == false ]]; then
-    apply_database "${is_fresh}" "${is_reconf}"
+    deb::apply_database "${is_fresh}" "${is_reconf}"
   fi
 
   reset_password_answers

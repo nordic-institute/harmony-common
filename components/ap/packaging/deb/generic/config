@@ -132,7 +132,6 @@ read_dropin_value() {
   printf '%s' "${value}"
 }
 
-# Keep in sync with harmony-deb:deb::get_dropin
 get_dropin() {
   local key="$1"
 
@@ -184,12 +183,10 @@ get_secret() {
   ref_config_get_secret_out="${ref_config_get_secret_raw}"
 }
 
-# Keep in sync with harmony-deb:deb::get_config
 get_config() {
   get_dropin "$1"
 }
 
-# Keep in sync with harmony-deb:deb::config_or_empty
 config_or_empty() {
   local value
   if value="$(get_config "$1")"; then
@@ -353,49 +350,6 @@ configure_debconf() {
   db_go
 
   require_debconf_value harmony-ap/database-user "Database user"
-
-  db_title "Harmony AP - Scheduler Database (advanced)"
-  db_input medium harmony-ap/scheduler-separate-db || true
-  db_go
-
-  db_get harmony-ap/scheduler-separate-db
-  if [[ "${RET:-false}" == true ]]; then
-    prompt_debconf_value harmony-ap/scheduler-database-host HARMONY_SCHEDULER_DB_HOST "" medium
-    db_go
-
-    require_debconf_value harmony-ap/scheduler-database-host "Scheduler database host"
-    db_get harmony-ap/scheduler-database-host
-    local scheduler_db_host="${RET}"
-
-    if [[ "${scheduler_db_host}" != "localhost" ]]; then
-      prompt_debconf_value harmony-ap/scheduler-database-type HARMONY_SCHEDULER_DB_TYPE "" medium
-
-      db_beginblock
-      prompt_debconf_value harmony-ap/scheduler-database-port HARMONY_SCHEDULER_DB_PORT "" medium
-      prompt_debconf_value harmony-ap/scheduler-database-schema HARMONY_SCHEDULER_DB_SCHEMA "" medium
-      db_endblock
-      db_go
-
-      require_debconf_number harmony-ap/scheduler-database-port "Scheduler database port"
-      require_debconf_value harmony-ap/scheduler-database-schema "Scheduler database schema"
-    elif [[ "${is_reconf}" == true ]]; then
-      prompt_debconf_value harmony-ap/scheduler-database-type HARMONY_SCHEDULER_DB_TYPE "" medium
-      db_go
-    fi
-
-    db_beginblock
-    prompt_debconf_value harmony-ap/scheduler-database-user HARMONY_SCHEDULER_DB_USER "" medium
-
-    local scheduler_db_password_secret
-    get_secret HARMONY_SCHEDULER_DB_PASSWORD scheduler_db_password_secret
-    if [[ "${IS_UPGRADE}" != true ]] || [[ -z "${scheduler_db_password_secret}" ]]; then
-      db_input medium harmony-ap/scheduler-database-password || true
-    fi
-    db_endblock
-    db_go
-
-    require_debconf_value harmony-ap/scheduler-database-user "Scheduler database user"
-  fi
 }
 
 case "${1:-}" in
