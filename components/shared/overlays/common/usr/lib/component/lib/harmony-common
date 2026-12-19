@@ -368,6 +368,68 @@ common::wait_for_resolved_database() {
     --db-user "${HARMONY_DB_USER}"
 }
 
+common::apply_changelog() {
+  local changelog="$1" url="$2" driver="$3" user="$4" password="$5"
+  local tls_mode="$6" tls_ca_path="$7" lock_wait_minutes="$8"
+
+  local -a options=(
+    --mode liquibase
+    --stage "${COMMON_STAGE}"
+    --db-driver-class "${driver}"
+    --db-user "${user}"
+    --db-tls-mode "${tls_mode}"
+    --db-tls-ca-path "${tls_ca_path}"
+    --changelog-file "${changelog}"
+    --indent-output
+  )
+  if [[ -n "${lock_wait_minutes}" ]]; then
+    options+=(--changelog-lock-wait-minutes "${lock_wait_minutes}")
+  fi
+  if [[ "${HARMONY_LOG_LEVEL:-}" == DEBUG ]]; then
+    options+=(--sql-show-sql-warnings)
+  fi
+
+  HARMONY_DB_PASSWORD="${password}" HARMONY_DB_URL="${url}" harmony-database "${options[@]}" -- update
+}
+
+common::apply_schema_migrations() {
+  local component="$1" lock_wait_minutes="${2:-}"
+
+  local password
+  common::secret_env_value HARMONY_DB_PASSWORD password
+  common::log INFO "Applying application database migrations."
+  common::apply_changelog db.changelog.xml "${HARMONY_DB_URL}" "${HARMONY_DB_DRIVER}" "${HARMONY_DB_USER}" \
+    "${password}" "${HARMONY_DB_TLS_MODE}" "${HARMONY_DB_TLS_CA_PATH:-}" "${lock_wait_minutes}" || return 1
+  common::log INFO "Application database migrations applied"
+
+  [[ "${component}" == ap ]] || return 0
+
+  local scheduler_host="${HARMONY_SCHEDULER_DB_HOST:-${HARMONY_DB_HOST}}"
+  local scheduler_port="${HARMONY_SCHEDULER_DB_PORT:-${HARMONY_DB_PORT}}"
+  local scheduler_user="${HARMONY_SCHEDULER_DB_USER:-${HARMONY_DB_USER}}"
+  if [[ "${scheduler_host}:${scheduler_port}" != "${HARMONY_DB_HOST}:${HARMONY_DB_PORT}" ]]; then
+    harmony-database \
+      --mode wait-for-db \
+      --stage "${COMMON_STAGE}" \
+      --db-host "${scheduler_host}" \
+      --db-port "${scheduler_port}" \
+      --db-user "${scheduler_user}" || return 1
+  fi
+
+  local scheduler_password
+  common::secret_env_value HARMONY_SCHEDULER_DB_PASSWORD scheduler_password
+  common::log INFO "Applying scheduler database migrations."
+  common::apply_changelog db.changelog-scheduler.xml \
+    "${HARMONY_SCHEDULER_DB_URL:-${HARMONY_DB_URL}}" \
+    "${HARMONY_SCHEDULER_DB_DRIVER:-${HARMONY_DB_DRIVER}}" \
+    "${scheduler_user}" \
+    "${scheduler_password:-${password}}" \
+    "${HARMONY_SCHEDULER_DB_TLS_MODE:-${HARMONY_DB_TLS_MODE}}" \
+    "${HARMONY_SCHEDULER_DB_TLS_CA_PATH:-${HARMONY_DB_TLS_CA_PATH:-}}" \
+    "${lock_wait_minutes}" || return 1
+  common::log INFO "Scheduler database migrations applied"
+}
+
 common::link_directory_defaults() {
   local source_dir="$1" dest_dir="$2" label="${3:-defaults}"
 

@@ -254,54 +254,6 @@ end_refused() {
   exit 2
 }
 
-schema_update() {
-  HARMONY_DB_PASSWORD="$5" harmony-database \
-    --mode liquibase \
-    --stage "${COMMON_STAGE}" \
-    --db-url "$2" \
-    --db-driver-class "$3" \
-    --db-user "$4" \
-    --db-tls-mode "$6" \
-    --db-tls-ca-path "$7" \
-    --changelog-file "$1" \
-    --indent-output \
-    -- update
-}
-
-run_schema_stage() {
-  local password
-  common::secret_env_value HARMONY_DB_PASSWORD password
-  common::log INFO "Applying the application database migrations."
-  schema_update db.changelog.xml "${HARMONY_DB_URL}" "${HARMONY_DB_DRIVER}" "${HARMONY_DB_USER}" \
-    "${password}" "${HARMONY_DB_TLS_MODE}" "${HARMONY_DB_TLS_CA_PATH:-}"
-
-  [[ "${COMPONENT}" == ap ]] || return 0
-
-  local scheduler_host="${HARMONY_SCHEDULER_DB_HOST:-${HARMONY_DB_HOST}}"
-  local scheduler_port="${HARMONY_SCHEDULER_DB_PORT:-${HARMONY_DB_PORT}}"
-  local scheduler_user="${HARMONY_SCHEDULER_DB_USER:-${HARMONY_DB_USER}}"
-  if [[ "${scheduler_host}:${scheduler_port}" != "${HARMONY_DB_HOST}:${HARMONY_DB_PORT}" ]]; then
-    harmony-database \
-      --mode wait-for-db \
-      --stage "${COMMON_STAGE}" \
-      --db-host "${scheduler_host}" \
-      --db-port "${scheduler_port}" \
-      --db-user "${scheduler_user}"
-  fi
-
-  local scheduler_password
-  common::secret_env_value HARMONY_SCHEDULER_DB_PASSWORD scheduler_password
-  [[ -n "${scheduler_password}" ]] || scheduler_password="${password}"
-  common::log INFO "Applying the scheduler database migrations."
-  schema_update db.changelog-scheduler.xml \
-    "${HARMONY_SCHEDULER_DB_URL:-${HARMONY_DB_URL}}" \
-    "${HARMONY_SCHEDULER_DB_DRIVER:-${HARMONY_DB_DRIVER}}" \
-    "${scheduler_user}" \
-    "${scheduler_password}" \
-    "${HARMONY_SCHEDULER_DB_TLS_MODE:-${HARMONY_DB_TLS_MODE}}" \
-    "${HARMONY_SCHEDULER_DB_TLS_CA_PATH:-${HARMONY_DB_TLS_CA_PATH:-}}"
-}
-
 main() {
   [[ -f "${MIGRATION_ADAPTER}" ]] || nothing_to_migrate
 
@@ -370,7 +322,7 @@ main() {
 
   migration_3_0_0_adapter::prepare_directories
   migration_3_0_0_secrets::relabel_ledger
-  run_schema_stage
+  common::apply_schema_migrations "${COMPONENT}" || exit 1
   MIGRATION_3_0_0_SECRETS_DRY_RUN=false migration_3_0_0_adapter::migrate_secrets "${origin}"
 
   tool_status=0

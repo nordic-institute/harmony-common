@@ -2,6 +2,43 @@
 # shellcheck extended-analysis=local # the full analysis is slow here
 load ../../../test_helper.bash
 
+stub_database_recorder() {
+  # shellcheck disable=SC2329 # started by the schema stage in place of the tool
+  harmony-database() {
+    {
+      printf 'arguments: %s\n' "$*"
+      printf 'url: %s\n' "${HARMONY_DB_URL-}"
+      printf 'password: %s\n' "${HARMONY_DB_PASSWORD-}"
+    } >> "${BATS_TEST_TMPDIR}/database.runs"
+    [[ "$*" != *"--changelog-file ${failing_changelog:-none} "* ]]
+  }
+}
+
+export_main_database() {
+  export HARMONY_DB_HOST=main.unit.local HARMONY_DB_PORT=3306
+  export HARMONY_DB_URL=jdbc:mysql://main.unit.local:3306/main_schema
+  export HARMONY_DB_DRIVER=com.mysql.cj.jdbc.Driver
+  export HARMONY_DB_USER=main_user HARMONY_DB_PASSWORD=main-secret
+  export HARMONY_DB_TLS_MODE=verify-full HARMONY_DB_TLS_CA_PATH=/etc/unit/main-ca.pem
+}
+
+changelog_run() {
+  local changelog="$1" driver="$2" user="$3" tls_mode="$4" tls_ca_path="$5" extra_options="$6" url="$7" password="$8"
+  printf 'arguments: --mode liquibase --stage unit --db-driver-class %s --db-user %s' "${driver}" "${user}"
+  printf ' --db-tls-mode %s --db-tls-ca-path %s --changelog-file %s' "${tls_mode}" "${tls_ca_path}" "${changelog}"
+  printf ' --indent-output%s -- update\nurl: %s\npassword: %s\n' "${extra_options}" "${url}" "${password}"
+}
+
+main_changelog_run() {
+  changelog_run "$1" com.mysql.cj.jdbc.Driver main_user verify-full /etc/unit/main-ca.pem "${2:-}" \
+    jdbc:mysql://main.unit.local:3306/main_schema main-secret
+}
+
+scheduler_wait_run() {
+  printf 'arguments: --mode wait-for-db --stage unit --db-host %s --db-port %s --db-user %s\n' "$1" "$2" "$3"
+  printf 'url: jdbc:mysql://main.unit.local:3306/main_schema\npassword: main-secret\n'
+}
+
 @test "common::db_client_command: names the MariaDB commands when a mariadb client is found on PATH" {
   source components/shared/overlays/common/usr/lib/component/lib/harmony-common
   touch "${BATS_TEST_TMPDIR}/mariadb"
@@ -662,4 +699,118 @@ load ../../../test_helper.bash
     HARMONY_DB_PASSWORD_FILE="${BATS_TEST_TMPDIR}/db.password" \
     run common::require_db_coordinates "test operation"
   assert_success
+}
+
+@test "common::apply_schema_migrations: applies both changelogs of the Access Point, the scheduler's under each setting it declares and under the main one's for the rest" {
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-common
+  stub_log
+  stub_database_recorder
+  export_main_database
+  COMMON_STAGE=unit
+  runs="${BATS_TEST_TMPDIR}/database.runs"
+  expected="${BATS_TEST_TMPDIR}/expected.runs"
+
+  run common::apply_schema_migrations ap
+  assert_success
+  assert_output "INFO: Applying application database migrations.
+INFO: Application database migrations applied
+INFO: Applying scheduler database migrations.
+INFO: Scheduler database migrations applied"
+  {
+    main_changelog_run db.changelog.xml
+    main_changelog_run db.changelog-scheduler.xml
+  } > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
+
+  rm "${runs}"
+  HARMONY_DB_SCHEMA=main_schema HARMONY_SCHEDULER_DB_SCHEMA=scheduler_schema run common::apply_schema_migrations ap
+  assert_success
+  assert_files_equal "${runs}" "${expected}"
+
+  rm "${runs}"
+  HARMONY_SCHEDULER_DB_PORT=3307 run common::apply_schema_migrations ap
+  assert_success
+  {
+    main_changelog_run db.changelog.xml
+    scheduler_wait_run main.unit.local 3307 main_user
+    main_changelog_run db.changelog-scheduler.xml
+  } > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
+
+  rm "${runs}"
+  HARMONY_SCHEDULER_DB_HOST=scheduler.unit.local \
+    HARMONY_SCHEDULER_DB_URL=jdbc:mariadb://scheduler.unit.local:3306/scheduler_schema \
+    HARMONY_SCHEDULER_DB_DRIVER=org.mariadb.jdbc.Driver \
+    HARMONY_SCHEDULER_DB_USER=scheduler_user HARMONY_SCHEDULER_DB_PASSWORD=scheduler-secret \
+    HARMONY_SCHEDULER_DB_TLS_MODE=preferred HARMONY_SCHEDULER_DB_TLS_CA_PATH=/etc/unit/scheduler-ca.pem \
+    run common::apply_schema_migrations ap
+  assert_success
+  {
+    main_changelog_run db.changelog.xml
+    scheduler_wait_run scheduler.unit.local 3306 scheduler_user
+    changelog_run db.changelog-scheduler.xml org.mariadb.jdbc.Driver scheduler_user preferred \
+      /etc/unit/scheduler-ca.pem "" jdbc:mariadb://scheduler.unit.local:3306/scheduler_schema scheduler-secret
+  } > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
+
+  rm "${runs}"
+  failing_changelog=db.changelog.xml
+  stage_status=0
+  common::apply_schema_migrations ap 2> "${BATS_TEST_TMPDIR}/stage.log" || stage_status=$?
+  assert_equal "${stage_status}" 1
+  main_changelog_run db.changelog.xml > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
+  assert_file_not_contains "${BATS_TEST_TMPDIR}/stage.log" applied
+}
+
+@test "common::apply_schema_migrations: applies one changelog when the component is the SMP" {
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-common
+  stub_log
+  stub_database_recorder
+  export_main_database
+  COMMON_STAGE=unit
+
+  HARMONY_SCHEDULER_DB_HOST=scheduler.unit.local run common::apply_schema_migrations smp
+
+  assert_success
+  assert_output "INFO: Applying application database migrations.
+INFO: Application database migrations applied"
+  main_changelog_run db.changelog.xml > "${BATS_TEST_TMPDIR}/expected.runs"
+  assert_files_equal "${BATS_TEST_TMPDIR}/database.runs" "${BATS_TEST_TMPDIR}/expected.runs"
+}
+
+@test "common::apply_schema_migrations: hands the lock wait to both changelogs when the caller gives one and asks for SQL warnings under DEBUG alone" {
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-common
+  stub_log
+  stub_database_recorder
+  export_main_database
+  COMMON_STAGE=unit
+  runs="${BATS_TEST_TMPDIR}/database.runs"
+  expected="${BATS_TEST_TMPDIR}/expected.runs"
+
+  HARMONY_LOG_LEVEL=INFO run common::apply_schema_migrations ap 1440
+  assert_success
+  {
+    main_changelog_run db.changelog.xml " --changelog-lock-wait-minutes 1440"
+    main_changelog_run db.changelog-scheduler.xml " --changelog-lock-wait-minutes 1440"
+  } > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
+
+  rm "${runs}"
+  HARMONY_LOG_LEVEL=DEBUG run common::apply_schema_migrations ap
+  assert_success
+  {
+    main_changelog_run db.changelog.xml " --sql-show-sql-warnings"
+    main_changelog_run db.changelog-scheduler.xml " --sql-show-sql-warnings"
+  } > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
+
+  rm "${runs}"
+  HARMONY_LOG_LEVEL=INFO run common::apply_schema_migrations ap
+  assert_success
+  {
+    main_changelog_run db.changelog.xml
+    main_changelog_run db.changelog-scheduler.xml
+  } > "${expected}"
+  assert_files_equal "${runs}" "${expected}"
 }
