@@ -99,6 +99,26 @@ load ../../../test_helper.bash
   assert_equal "${env_class[HARMONY_T_PATH]}" operator
 }
 
+@test "computes_shared::undeclared_db_tls_mode: prints preferred when the host is localhost and no URL is given, and verify-full for every other pair" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-env
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
+
+  run computes_shared::undeclared_db_tls_mode localhost ""
+  assert_success
+  assert_output preferred
+
+  local host
+  for host in db.example.org 127.0.0.1 ::1 ""; do
+    run computes_shared::undeclared_db_tls_mode "${host}" ""
+    assert_success
+    assert_output verify-full
+  done
+
+  run computes_shared::undeclared_db_tls_mode localhost jdbc:mysql://localhost:3306/harmony_ap
+  assert_success
+  assert_output verify-full
+}
+
 @test "computes_shared::compute_db_url: composes the URL from the tuple under the posture when no URL is set" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-env
   source components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
@@ -106,7 +126,8 @@ load ../../../test_helper.bash
   env_emit_origin=db_url
 
   computes_shared::compute_db_url
-  assert_equal "${#emit_buffer[@]}" 0
+  assert_equal "${#emit_buffer[@]}" 1
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]}" verify-full
 
   expected_url="$(database::build_url mysql db 3306 harmony_ap verify-full /etc/harmony-ap/db-ca.pem)"
   HARMONY_DB_TYPE=mysql HARMONY_DB_HOST=db HARMONY_DB_PORT=3306 HARMONY_DB_SCHEMA=harmony_ap \
@@ -147,6 +168,72 @@ load ../../../test_helper.bash
   assert_equal "${HARMONY_DB_SCHEMA}" smp
   assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
   assert_equal "${emit_buffer[HARMONY_DB_DRIVER]}" "${expected_driver}"
+}
+
+@test "computes_shared::compute_db_url: publishes the mode as a default from the host and the URL as declared when none is set" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-env
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
+  env_emit_class=derived
+  env_emit_origin=db_url
+
+  expected_url="$(database::build_url mysql localhost 3306 harmony_ap preferred "")"
+  HARMONY_DB_TYPE=mysql HARMONY_DB_HOST=localhost HARMONY_DB_PORT=3306 HARMONY_DB_SCHEMA=harmony_ap \
+    computes_shared::compute_db_url
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]}" preferred
+  assert_equal "${env_class[HARMONY_DB_TLS_MODE]}" default
+  assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
+
+  unset HARMONY_DB_URL HARMONY_DB_TLS_MODE
+  emit_buffer=()
+  env_class=()
+  expected_url="$(database::build_url mysql db 3306 harmony_ap verify-full "")"
+  HARMONY_DB_TYPE=mysql HARMONY_DB_HOST=db HARMONY_DB_PORT=3306 HARMONY_DB_SCHEMA=harmony_ap \
+    computes_shared::compute_db_url
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]}" verify-full
+  assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
+
+  unset HARMONY_DB_URL HARMONY_DB_TLS_MODE
+  emit_buffer=()
+  env_class=()
+  expected_url="$(database::build_url mysql localhost 3306 harmony_ap verify-ca "")"
+  HARMONY_DB_TYPE=mysql HARMONY_DB_HOST=localhost HARMONY_DB_PORT=3306 HARMONY_DB_SCHEMA=harmony_ap \
+    HARMONY_DB_TLS_MODE=verify-ca computes_shared::compute_db_url
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]-absent}" absent
+  assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
+
+  unset HARMONY_DB_URL HARMONY_DB_TLS_MODE
+  emit_buffer=()
+  env_class=([HARMONY_DB_HOST]=default)
+  HARMONY_DB_HOST=localhost
+  HARMONY_DB_URL=jdbc:mysql://localhost:3306/harmony_ap
+  expected_url="$(database::url_with_tls_params "${HARMONY_DB_URL}" mysql verify-full "")"
+  computes_shared::compute_db_url
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]}" verify-full
+  assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
+}
+
+@test "computes_shared::compute_db_url: leaves a mode set empty as it is on the tuple and on the URL" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-env
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
+  env_emit_class=derived
+  env_emit_origin=db_url
+  HARMONY_DB_TLS_MODE=""
+
+  expected_url="$(database::build_url mysql db 3306 harmony_ap verify-full "")"
+  HARMONY_DB_TYPE=mysql HARMONY_DB_HOST=db HARMONY_DB_PORT=3306 HARMONY_DB_SCHEMA=harmony_ap \
+    computes_shared::compute_db_url
+  assert_equal "${HARMONY_DB_TLS_MODE-unset}" ""
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]-absent}" absent
+  assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
+
+  emit_buffer=()
+  env_class=()
+  HARMONY_DB_URL=jdbc:mysql://db:3306/harmony_ap
+  expected_url="$(database::url_with_tls_params "${HARMONY_DB_URL}" mysql verify-full "")"
+  computes_shared::compute_db_url
+  assert_equal "${HARMONY_DB_TLS_MODE-unset}" ""
+  assert_equal "${emit_buffer[HARMONY_DB_TLS_MODE]-absent}" absent
+  assert_equal "${emit_buffer[HARMONY_DB_URL]}" "${expected_url}"
 }
 
 @test "computes_shared::compute_db_url: names the payload's file as the CA path before the URL is read when a CA payload is set" {

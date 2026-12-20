@@ -375,7 +375,7 @@ fill_main_datasource() {
   assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_DRIVER]}" "${expected_driver}"
 }
 
-@test "computes_ap::compute_scheduler_db: inherits the main posture and the file the main datasource reads when it sets no TLS row" {
+@test "computes_ap::compute_scheduler_db: takes the main mode and the file the main datasource reads when it sets neither a host nor a URL" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-env
   source components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
   source components/ap/overlays/common/usr/lib/harmony-ap/lib/harmony-env-computes-ap
@@ -412,6 +412,58 @@ fill_main_datasource() {
   assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_TLS_CA_PATH]-absent}" absent
   expected_url="$(database::build_url mysql db 3306 harmony_ap verify-ca /etc/harmony-ap/db-ca.pem)"
   assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_URL]}" "${expected_url}"
+
+  unset "${!HARMONY_SCHEDULER_@}"
+  emit_buffer=()
+  env_class=()
+  HARMONY_DB_TLS_MODE=""
+  HARMONY_SCHEDULER_DB_SCHEMA=quartz computes_ap::compute_scheduler_db
+  expected_url="$(database::build_url mysql db 3306 quartz verify-full /etc/harmony-ap/db-ca.pem)"
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_URL]}" "${expected_url}"
+}
+
+@test "computes_ap::compute_scheduler_db: takes the mode of its own host and URL when it declares either and no mode" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-env
+  source components/shared/overlays/common/usr/lib/component/lib/harmony-env-computes-shared
+  source components/ap/overlays/common/usr/lib/harmony-ap/lib/harmony-env-computes-ap
+  env_emit_class=derived
+  env_emit_origin=scheduler_db
+  fill_main_datasource
+  HARMONY_DB_TLS_MODE=preferred
+
+  HARMONY_SCHEDULER_DB_HOST=quartz-db HARMONY_SCHEDULER_DB_PASSWORD=quartz-secret computes_ap::compute_scheduler_db
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_TLS_MODE]}" verify-full
+  expected_url="$(database::build_url mysql quartz-db 3306 harmony_ap verify-full "")"
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_URL]}" "${expected_url}"
+
+  unset "${!HARMONY_SCHEDULER_@}"
+  emit_buffer=()
+  env_class=()
+  HARMONY_SCHEDULER_DB_HOST=db computes_ap::compute_scheduler_db
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_TLS_MODE]}" verify-full
+
+  unset "${!HARMONY_SCHEDULER_@}"
+  emit_buffer=()
+  env_class=()
+  HARMONY_SCHEDULER_DB_URL=jdbc:mysql://localhost:3306/quartz HARMONY_SCHEDULER_DB_PASSWORD=quartz-secret \
+    computes_ap::compute_scheduler_db
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_TLS_MODE]}" verify-full
+
+  unset "${!HARMONY_SCHEDULER_@}"
+  emit_buffer=()
+  env_class=()
+  HARMONY_DB_TLS_MODE=verify-full
+  HARMONY_SCHEDULER_DB_HOST=localhost HARMONY_SCHEDULER_DB_PASSWORD=quartz-secret computes_ap::compute_scheduler_db
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_TLS_MODE]}" preferred
+  expected_url="$(database::build_url mysql localhost 3306 harmony_ap preferred "")"
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_URL]}" "${expected_url}"
+
+  unset "${!HARMONY_SCHEDULER_@}"
+  emit_buffer=()
+  env_class=()
+  HARMONY_SCHEDULER_DB_HOST=quartz-db HARMONY_SCHEDULER_DB_PASSWORD=quartz-secret computes_ap::compute_scheduler_db
+  assert_equal "${HARMONY_SCHEDULER_DB_TLS_MODE-unset}" unset
+  assert_equal "${emit_buffer[HARMONY_SCHEDULER_DB_TLS_MODE]-absent}" absent
 }
 
 @test "computes_ap::compute_scheduler_db: names its own payload's file as its CA and inherits no payload when the scheduler carries a CA payload" {

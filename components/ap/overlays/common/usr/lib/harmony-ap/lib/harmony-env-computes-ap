@@ -180,7 +180,13 @@ computes_ap::compute_scheduler_db() {
   main_effective_ca="$(database::tls_effective_ca_path main "${HARMONY_DB_TLS_CA_PATH:-}" \
     "${HARMONY_DB_TLS_CA_B64:-}" "${HARMONY_RUNTIME_DIR:-}")" || return 1
   if [[ -z "${HARMONY_SCHEDULER_DB_TLS_MODE:-}" ]]; then
-    HARMONY_SCHEDULER_DB_TLS_MODE="${HARMONY_DB_TLS_MODE:-}"
+    if [[ -z "${HARMONY_SCHEDULER_DB_HOST:-}" && -z "${HARMONY_SCHEDULER_DB_URL:-}" \
+       && -n "${HARMONY_DB_TLS_MODE:-}" ]]; then
+      HARMONY_SCHEDULER_DB_TLS_MODE="${HARMONY_DB_TLS_MODE}"
+    else
+      HARMONY_SCHEDULER_DB_TLS_MODE="$(computes_shared::undeclared_db_tls_mode \
+        "${HARMONY_SCHEDULER_DB_HOST:-}" "${HARMONY_SCHEDULER_DB_URL:-}")" || return 1
+    fi
   fi
   if [[ -z "${HARMONY_SCHEDULER_DB_TLS_CA_B64:-}" && -z "${HARMONY_SCHEDULER_DB_TLS_CA_PATH:-}" ]]; then
     HARMONY_SCHEDULER_DB_TLS_CA_PATH="${main_effective_ca}"

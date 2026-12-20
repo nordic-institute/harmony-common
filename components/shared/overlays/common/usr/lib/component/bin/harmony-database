@@ -18,7 +18,6 @@ fi
 
 readonly DATABASE_DEFAULT_PORT="3306"
 
-readonly DATABASE_DEFAULT_TLS_MODE="verify-full"
 readonly DATABASE_TLS_TRANSFORM_CLASS="org.niis.harmony.jdbc.trust.HarmonyPemProviderTransform"
 readonly DATABASE_TLS_KEYSTORE_TYPE="HARMONY_PEM"
 readonly DATABASE_SYSTEM_CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
@@ -95,9 +94,6 @@ database::build_url() {
     || common::die "Missing required database schema, cannot construct database URL"
   if [[ -z "${db_port}" ]]; then
     db_port="${DATABASE_DEFAULT_PORT}"
-  fi
-  if [[ -z "${mode}" ]]; then
-    mode="${DATABASE_DEFAULT_TLS_MODE}"
   fi
 
   local url_prefix fixed_params posture
@@ -323,7 +319,7 @@ database::url_refuse_provider_parameters() {
 }
 
 database::settle_tls_posture() {
-  database_tls_mode="${database_tls_mode:-${HARMONY_DB_TLS_MODE:-${DATABASE_DEFAULT_TLS_MODE}}}"
+  database_tls_mode="${database_tls_mode:-${HARMONY_DB_TLS_MODE:-}}"
   database_tls_ca_path="${database_tls_ca_path:-${HARMONY_DB_TLS_CA_PATH:-}}"
   case "${database_tls_mode}" in
     disabled|preferred|verify-ca|verify-full) ;;
@@ -544,7 +540,7 @@ database::log_tls_verification_advice() {
   package="$(basename "${COMMON_PKG_DIR}")"
   common::log ERROR "A verifiable server certificate for that host name is required under this mode. If the server presents a private CA, set HARMONY_DB_TLS_CA_PATH to that CA file. To keep an unverified connection consciously, set HARMONY_DB_TLS_MODE=preferred or disabled."
   if [[ "${package}" == harmony-ap ]]; then
-    common::log ERROR "A separate scheduler database takes these two settings from HARMONY_SCHEDULER_DB_TLS_MODE and HARMONY_SCHEDULER_DB_TLS_CA_PATH when it sets them, and from the two above otherwise."
+    common::log ERROR "A scheduler database that sets a host or a URL of its own takes its mode from HARMONY_SCHEDULER_DB_TLS_MODE and never from HARMONY_DB_TLS_MODE. It reads HARMONY_SCHEDULER_DB_TLS_CA_PATH, or the CA file above when it sets none."
   fi
 }
 

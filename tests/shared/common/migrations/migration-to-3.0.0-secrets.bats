@@ -258,8 +258,8 @@ RECORDER
     assert_equal "${vector[i]}" "${expected[i]}"
   done
 
-  migration_3_0_0_secrets::sql_query "SELECT 1" answer
-  options_text="$(database::client_tls_options "${recorder}" "${DATABASE_DEFAULT_TLS_MODE}" "")"
+  HARMONY_DB_TLS_MODE=verify-full migration_3_0_0_secrets::sql_query "SELECT 1" answer
+  options_text="$(database::client_tls_options "${recorder}" verify-full "")"
   readarray -t options <<< "${options_text}"
   expected=("${options[@]}" -hdb.unit.local -P3306 -uunit -Dunit_schema -N -s -e "SELECT 1")
   readarray -d '' -t vector < "${BATS_TEST_TMPDIR}/client.arguments"

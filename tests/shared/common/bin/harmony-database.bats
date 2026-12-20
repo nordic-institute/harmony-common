@@ -55,10 +55,14 @@ RECORDER
   chmod +x "${BATS_TEST_TMPDIR}/liquibase"
 }
 
-main_liquibase() {
+main_liquibase_without_environment_mode() {
   HARMONY_DB_PASSWORD=unit-secret database::main --mode liquibase --db-user unit \
     --liquibase-home "${BATS_TEST_TMPDIR}" --driver-dir "${BATS_TEST_TMPDIR}" \
     --search-path "${BATS_TEST_TMPDIR}" --changelog-file db.changelog.xml "$@"
+}
+
+main_liquibase() {
+  HARMONY_DB_TLS_MODE="${HARMONY_DB_TLS_MODE-verify-full}" main_liquibase_without_environment_mode "$@"
 }
 
 fill_liquibase_globals() {
@@ -122,31 +126,31 @@ fill_liquibase_globals() {
   refute_output --partial second
 }
 
-@test "database::build_url: composes the URL from the tuple and takes each default when a part is empty" {
+@test "database::build_url: composes the URL from the tuple and takes the default type and port when either is empty" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-database
 
-  run database::build_url mysql localhost 3306 harmony_ap
+  run database::build_url mysql localhost 3306 harmony_ap verify-full
   assert_success
   assert_output "jdbc:mysql://localhost:3306/harmony_ap?sslMode=verify_identity&allowPublicKeyRetrieval=true&connectionTimeZone=UTC"
 
-  run database::build_url mariadb db.example.com 3307 sch
+  run database::build_url mariadb db.example.com 3307 sch verify-full
   assert_success
   assert_output "jdbc:mariadb://db.example.com:3307/sch?sslMode=verify-full&serverSslCert=${DATABASE_SYSTEM_CA_BUNDLE}&connectionTimeZone=UTC"
 
-  run database::build_url "" h 3306 s
+  run database::build_url "" h 3306 s verify-full
   assert_success
   assert_output "jdbc:mysql://h:3306/s?sslMode=verify_identity&allowPublicKeyRetrieval=true&connectionTimeZone=UTC"
 
-  run database::build_url mysql h "" s
+  run database::build_url mysql h "" s verify-full
   assert_success
   assert_output "jdbc:mysql://h:${DATABASE_DEFAULT_PORT}/s?sslMode=verify_identity&allowPublicKeyRetrieval=true&connectionTimeZone=UTC"
 
-  run database::build_url mysql 2001:db8::1 3306 sch
+  run database::build_url mysql 2001:db8::1 3306 sch verify-full
   assert_success
   assert_output "jdbc:mysql://[2001:db8::1]:3306/sch?sslMode=verify_identity&allowPublicKeyRetrieval=true&connectionTimeZone=UTC"
 }
 
-@test "database::build_url: refuses when the tuple lacks a host or a schema or names a type it does not know" {
+@test "database::build_url: refuses when the tuple lacks a host or a schema, names a type it does not know or comes with no mode" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-database
   stub_log
 
@@ -161,6 +165,10 @@ fill_liquibase_globals() {
   run database::build_url postgresql h 3306 s
   assert_failure
   assert_output --partial "Unsupported database type: 'postgresql'"
+
+  run database::build_url mysql h 3306 s
+  assert_failure
+  assert_output --partial "Unsupported database TLS mode: ''"
 }
 
 @test "database::type_from_url: refuses when the URL's scheme names no supported engine" {
@@ -805,15 +813,16 @@ fill_liquibase_globals() {
   url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
   assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${expected_url}"
 
-  run main_liquibase --db-type mysql --db-host db.unit.local --db-port 3306 --db-schema unit_schema -- update
+  HARMONY_DB_TLS_MODE=preferred run main_liquibase --db-type mysql --db-host db.unit.local --db-port 3306 \
+    --db-schema unit_schema -- update
   assert_success
-  assert_output --partial "Running db.changelog.xml under the database TLS posture 'verify-full'"
-  expected_url="$(database::build_url mysql db.unit.local 3306 unit_schema verify-full "")"
+  assert_output --partial "Running db.changelog.xml under the database TLS posture 'preferred'"
+  expected_url="$(database::build_url mysql db.unit.local 3306 unit_schema preferred "")"
   url_record="$(grep -e '^LIQUIBASE_COMMAND_URL=' "${BATS_TEST_TMPDIR}/liquibase.environment")"
   assert_equal "${url_record}" "LIQUIBASE_COMMAND_URL=${expected_url}"
 }
 
-@test "database::main: passes the operator's URL to Liquibase as it is and names no posture when a URL is given with no mode" {
+@test "database::main: passes the operator's URL to Liquibase as it is and names no posture when a URL is given with no --db-tls-mode" {
   prepare_database_package harmony-ap
   # shellcheck source=components/shared/overlays/common/usr/lib/component/bin/harmony-database
   source "${BATS_TEST_TMPDIR}/harmony-ap/bin/harmony-database"
@@ -977,7 +986,7 @@ fill_liquibase_globals() {
   assert_stderr --partial "ran under the database TLS posture 'verify-full'"
   assert_stderr --partial "check the following"
   assert_stderr --partial "set HARMONY_DB_TLS_CA_PATH to that CA file"
-  assert_stderr --partial "HARMONY_SCHEDULER_DB_TLS_MODE and HARMONY_SCHEDULER_DB_TLS_CA_PATH"
+  assert_stderr --partial "takes its mode from HARMONY_SCHEDULER_DB_TLS_MODE and never from HARMONY_DB_TLS_MODE"
   calls="$(< "${BATS_TEST_TMPDIR}/calls")"
   assert_equal "${calls}" history-table
 
@@ -991,7 +1000,7 @@ fill_liquibase_globals() {
   assert_stderr --partial "ran under the database TLS posture 'verify-full'"
   assert_stderr --partial "check the following"
   assert_stderr --partial "set HARMONY_DB_TLS_CA_PATH to that CA file"
-  assert_stderr --partial "HARMONY_SCHEDULER_DB_TLS_MODE and HARMONY_SCHEDULER_DB_TLS_CA_PATH"
+  assert_stderr --partial "takes its mode from HARMONY_SCHEDULER_DB_TLS_MODE and never from HARMONY_DB_TLS_MODE"
   calls="$(< "${BATS_TEST_TMPDIR}/calls")"
   assert_equal "${calls}" $'history-table\nhistory-names'
 
@@ -1074,7 +1083,7 @@ fill_liquibase_globals() {
   assert_file_not_exists "${BATS_TEST_TMPDIR}/calls"
 }
 
-@test "database::main: refuses before anything connects when the CA path cannot ride the URL or the mode is unsupported" {
+@test "database::main: refuses before anything connects when the CA path cannot ride the URL or the mode is unsupported or not given" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-database
   stub_log
   stub_db_client_command
@@ -1091,6 +1100,18 @@ fill_liquibase_globals() {
     --db-tls-mode required -- update
   assert_failure
   assert_output --partial "Unsupported database TLS mode: 'required'"
+  assert_file_not_exists "${BATS_TEST_TMPDIR}/calls"
+
+  unset HARMONY_DB_TLS_MODE
+  run main_liquibase_without_environment_mode --db-type mysql --db-host db.unit.local --db-port 3306 \
+    --db-schema unit_schema -- update
+  assert_failure
+  assert_output --partial "Unsupported database TLS mode: ''"
+  assert_file_not_exists "${BATS_TEST_TMPDIR}/calls"
+
+  run main_liquibase_without_environment_mode --db-url jdbc:mysql://db.unit.local:3306/unit_schema -- update
+  assert_failure
+  assert_output --partial "Unsupported database TLS mode: ''"
   assert_file_not_exists "${BATS_TEST_TMPDIR}/calls"
 }
 

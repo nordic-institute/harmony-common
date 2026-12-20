@@ -58,8 +58,21 @@ computes_shared::compute_logback_payload_path() {
   computes_shared::payload_path_follows HARMONY_LOGBACK_CONFIG_PATH HARMONY_LOGBACK_CONFIG_B64 logback.xml
 }
 
+computes_shared::undeclared_db_tls_mode() {
+  local host="$1" url="$2"
+  if [[ -z "${url}" && "${host}" == localhost ]]; then
+    printf '%s\n' preferred
+  else
+    printf '%s\n' verify-full
+  fi
+}
+
 computes_shared::compute_db_url() {
-  local ca
+  local ca undeclared_mode mode
+  undeclared_mode="$(computes_shared::undeclared_db_tls_mode "${HARMONY_DB_HOST:-}" \
+    "${HARMONY_DB_URL:-}")" || return 1
+  common::emit_default_if_unset HARMONY_DB_TLS_MODE "${undeclared_mode}"
+  mode="${HARMONY_DB_TLS_MODE:-${undeclared_mode}}"
   computes_shared::db_tls_payload_path_follows main HARMONY_DB_TLS_CA_PATH HARMONY_DB_TLS_CA_B64 || return 1
   if [[ -n "${HARMONY_DB_URL:-}" ]]; then
     database::url_refuse_tls_parameters HARMONY_DB_URL HARMONY_DB_TLS_MODE HARMONY_DB_TLS_CA_PATH "${HARMONY_DB_URL}"
@@ -72,20 +85,20 @@ computes_shared::compute_db_url() {
     computes_shared::settle_db_url_authority_value HARMONY_DB_HOST   "${parsed_host}"   HARMONY_DB_URL
     computes_shared::settle_db_url_authority_value HARMONY_DB_PORT   "${parsed_port}"   HARMONY_DB_URL
     computes_shared::settle_db_url_authority_value HARMONY_DB_SCHEMA "${parsed_schema}" HARMONY_DB_URL
-    ca="$(computes_shared::db_tls_embedded_ca_path main "${HARMONY_DB_TLS_MODE:-}" \
+    ca="$(computes_shared::db_tls_embedded_ca_path main "${mode}" \
       HARMONY_DB_TLS_CA_PATH HARMONY_DB_TLS_CA_B64)" || return 1
-    if database::tls_composes_provider "${parsed_type}" "${HARMONY_DB_TLS_MODE:-}" "${ca}"; then
+    if database::tls_composes_provider "${parsed_type}" "${mode}" "${ca}"; then
       database::url_refuse_provider_parameters HARMONY_DB_URL "${HARMONY_DB_URL}"
     fi
     local url_with_posture
     url_with_posture="$(database::url_with_tls_params "${HARMONY_DB_URL}" "${parsed_type}" \
-      "${HARMONY_DB_TLS_MODE:-}" "${ca}")" || return 1
+      "${mode}" "${ca}")" || return 1
     env::emit HARMONY_DB_URL "${url_with_posture}"
     return 0
   fi
 
   [[ -n "${HARMONY_DB_HOST:-}" ]] || return 0
-  ca="$(computes_shared::db_tls_embedded_ca_path main "${HARMONY_DB_TLS_MODE:-}" \
+  ca="$(computes_shared::db_tls_embedded_ca_path main "${mode}" \
     HARMONY_DB_TLS_CA_PATH HARMONY_DB_TLS_CA_B64)" || return 1
   local db_url
   db_url="$(database::build_url \
@@ -93,7 +106,7 @@ computes_shared::compute_db_url() {
     "${HARMONY_DB_HOST}" \
     "${HARMONY_DB_PORT:-}" \
     "${HARMONY_DB_SCHEMA:-}" \
-    "${HARMONY_DB_TLS_MODE:-}" \
+    "${mode}" \
     "${ca}")" || return 1
   env::emit HARMONY_DB_URL "${db_url}"
 }
