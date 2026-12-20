@@ -571,10 +571,6 @@ deb::get_config() {
   printf '%s' "${deb_unit_settings[$1]}"
 }
 
-deb::config_or_empty() {
-  deb::get_config "$1" || true
-}
-
 # db_metaget runs at statement level, never inside a command substitution, so
 # the confmodule protocol stays well-ordered.
 deb::effective_db_value() {
@@ -633,41 +629,6 @@ deb::apply_database() {
 
   harmony-update-database </dev/null >&2 3>&- \
     || common::die "The database migration failed. Its cause is named above, or where HARMONY_LOG_SHELL_OUTPUT sends the service's shell log. Correct it, then run dpkg --configure -a."
-}
-
-deb::settle_db_tls_rows() {
-  local main_host="$1" scheduler_host_name="${2:-}" scheduler_url_name="${3:-}" scheduler_mode_name="${4:-}"
-  local main_url scheduler_host="" scheduler_url="" main_local=false scheduler_local
-  main_url="$(deb::config_or_empty HARMONY_DB_URL)" || return 1
-  if [[ -n "${scheduler_mode_name}" ]]; then
-    scheduler_host="$(deb::config_or_empty "${scheduler_host_name}")" || return 1
-    scheduler_url="$(deb::config_or_empty "${scheduler_url_name}")" || return 1
-  fi
-
-  if [[ "${main_host}" == localhost && -z "${main_url}" ]]; then
-    main_local=true
-    deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" HARMONY_DB_TLS_MODE preferred || return 1
-  else
-    deb::clear_dropin HARMONY_DB_TLS_MODE || return 1
-  fi
-  [[ -n "${scheduler_mode_name}" ]] || return 0
-
-  if [[ -n "${scheduler_url}" ]]; then
-    scheduler_local=false
-  elif [[ -n "${scheduler_host}" ]]; then
-    scheduler_local=false
-    [[ "${scheduler_host}" != localhost ]] || scheduler_local=true
-  else
-    scheduler_local="${main_local}"
-  fi
-
-  if [[ "${scheduler_local}" == "${main_local}" ]]; then
-    deb::clear_dropin "${scheduler_mode_name}"
-  elif [[ "${scheduler_local}" == true ]]; then
-    deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" "${scheduler_mode_name}" preferred
-  else
-    deb::upsert_keyvalue "${DEB_DROPIN_HARMONY_FILE}" "${scheduler_mode_name}" verify-full
-  fi
 }
 
 deb::read_main_environment() {

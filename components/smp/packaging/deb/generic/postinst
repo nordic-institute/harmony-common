@@ -46,11 +46,6 @@ apply_debconf_answers() {
   apply_debconf compare    harmony-smp/database-user     HARMONY_DB_USER
   apply_debconf deb::set_secret harmony-smp/database-password HARMONY_DB_PASSWORD
 
-  deb::read_service_settings "package configuration"
-  local db_host
-  deb::effective_db_value db_host HARMONY_DB_HOST harmony-smp/database-host
-  deb::settle_db_tls_rows "${db_host}"
-
   apply_debconf compare harmony-smp/tomcatport HARMONY_SERVER_PORT
 }
 
@@ -109,6 +104,7 @@ configure_package() {
   deb::prepare_file "${DEB_DROPIN_HARMONY_FILE}" root:root 0644 022 "${DEB_DROPIN_HARMONY_HEADER}"
 
   apply_debconf_answers
+  deb::read_service_settings "package configuration"
   restrict_sensitive_conffiles
 
   if [[ "${migration_pending}" == false ]]; then
