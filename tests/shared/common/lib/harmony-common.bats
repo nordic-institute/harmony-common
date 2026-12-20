@@ -35,7 +35,7 @@ main_changelog_run() {
 }
 
 scheduler_wait_run() {
-  printf 'arguments: --mode wait-for-db --stage unit --db-host %s --db-port %s --db-user %s\n' "$1" "$2" "$3"
+  printf 'arguments: --mode wait-for-db --stage unit --db-host %s --db-port %s\n' "$1" "$2"
   printf 'url: jdbc:mysql://main.unit.local:3306/main_schema\npassword: main-secret\n'
 }
 
@@ -732,7 +732,7 @@ INFO: Scheduler database migrations applied"
   assert_success
   {
     main_changelog_run db.changelog.xml
-    scheduler_wait_run main.unit.local 3307 main_user
+    scheduler_wait_run main.unit.local 3307
     main_changelog_run db.changelog-scheduler.xml
   } > "${expected}"
   assert_files_equal "${runs}" "${expected}"
@@ -747,7 +747,7 @@ INFO: Scheduler database migrations applied"
   assert_success
   {
     main_changelog_run db.changelog.xml
-    scheduler_wait_run scheduler.unit.local 3306 scheduler_user
+    scheduler_wait_run scheduler.unit.local 3306
     changelog_run db.changelog-scheduler.xml org.mariadb.jdbc.Driver scheduler_user preferred \
       /etc/unit/scheduler-ca.pem "" jdbc:mariadb://scheduler.unit.local:3306/scheduler_schema scheduler-secret
   } > "${expected}"

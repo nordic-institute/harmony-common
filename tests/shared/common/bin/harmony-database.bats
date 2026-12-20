@@ -554,6 +554,43 @@ fill_liquibase_globals() {
   assert_output --partial "HARMONY_DB_URL carries the driver parameter 'properties%54ransform'"
 }
 
+@test "database::wait_for_server: pings under the preferred options and names no user" {
+  source components/shared/overlays/common/usr/lib/component/bin/harmony-database
+  stub_log
+  recorder="${BATS_TEST_TMPDIR}/mysqladmin"
+  # shellcheck disable=SC2329 # called by the wait to select the client
+  common::db_client_command() {
+    printf '%s\n' "${recorder}"
+  }
+  cat > "${recorder}" <<'RECORDER'
+#!/usr/bin/env bash
+printf '%s\0' "$@" > "$(dirname "$0")/client.arguments"
+RECORDER
+  chmod +x "${recorder}"
+  # shellcheck disable=SC2329 # the wait calls it in place of the host's command
+  timeout() {
+    shift
+    "$@"
+  }
+  local options_text
+  local -a options expected vector
+  database_host=db.unit.local
+  database_port=3307
+  database_user=unit
+
+  run database::wait_for_server
+
+  assert_success
+  options_text="$(database::client_tls_options "${recorder}" preferred)"
+  readarray -t options <<< "${options_text}"
+  expected=("${options[@]}" ping -h db.unit.local -P 3307)
+  readarray -d '' -t vector < "${BATS_TEST_TMPDIR}/client.arguments"
+  assert_equal "${#vector[@]}" "${#expected[@]}"
+  for (( i = 0; i < ${#expected[@]}; i++ )); do
+    assert_equal "${vector[i]}" "${expected[i]}"
+  done
+}
+
 @test "database::adjust_migration_url_for_snapshot_isolation: appends the session variable when the driver is MariaDB's and the server knows the variable" {
   source components/shared/overlays/common/usr/lib/component/bin/harmony-database
   stub_db_client_command

@@ -13,5 +13,4 @@ harmony-database \
   --mode wait-for-db \
   --stage "${COMMON_STAGE}" \
   --db-host "${HARMONY_DB_HOST}" \
-  --db-port "${HARMONY_DB_PORT}" \
-  --db-user "${HARMONY_DB_USER}"
+  --db-port "${HARMONY_DB_PORT}"

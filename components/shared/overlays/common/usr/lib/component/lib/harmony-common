@@ -364,8 +364,7 @@ common::wait_for_resolved_database() {
     --mode wait-for-db \
     --stage "${COMMON_STAGE}" \
     --db-host "${HARMONY_DB_HOST}" \
-    --db-port "${HARMONY_DB_PORT}" \
-    --db-user "${HARMONY_DB_USER}"
+    --db-port "${HARMONY_DB_PORT}"
 }
 
 common::apply_changelog() {
@@ -412,8 +411,7 @@ common::apply_schema_migrations() {
       --mode wait-for-db \
       --stage "${COMMON_STAGE}" \
       --db-host "${scheduler_host}" \
-      --db-port "${scheduler_port}" \
-      --db-user "${scheduler_user}" || return 1
+      --db-port "${scheduler_port}" || return 1
   fi
 
   local scheduler_password

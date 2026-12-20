@@ -151,7 +151,7 @@ ${package}/bin/harmony-update-database
   assert_file_contains "${package}/bin/harmony-env.environment" "^HARMONY_SERVER_PORT=8443$"
   assert_file_contains "${package}/bin/harmony-env.environment" "^SITE_FLAG=1$"
   runs="$(grep -e '^arguments: ' "${package}/bin/harmony-database.runs")"
-  assert_equal "${runs}" "arguments: --mode wait-for-db --stage update-database --db-host db.unit.local --db-port 3306 --db-user unit
+  assert_equal "${runs}" "arguments: --mode wait-for-db --stage update-database --db-host db.unit.local --db-port 3306
 arguments: --mode liquibase --stage update-database --db-driver-class com.mysql.cj.jdbc.Driver --db-user unit --db-tls-mode verify-full --db-tls-ca-path  --changelog-file db.changelog.xml --indent-output -- update
 arguments: --mode liquibase --stage update-database --db-driver-class com.mysql.cj.jdbc.Driver --db-user unit --db-tls-mode verify-full --db-tls-ca-path  --changelog-file db.changelog-scheduler.xml --indent-output -- update"
 }

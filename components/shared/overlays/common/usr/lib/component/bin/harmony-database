@@ -368,8 +368,6 @@ database::resolve_connection_details() {
 }
 
 database::wait_for_server() {
-  [[ -n "${database_user:-}" ]] || common::die "Database user must be set"
-
   common::log INFO "Waiting for database ${database_host}:${database_port} to become available..."
 
   local admin_client options_text
@@ -379,12 +377,12 @@ database::wait_for_server() {
   options_text="$(database::client_tls_options "${admin_client}" preferred)" || return 1
   readarray -t tls_options <<<"${options_text}"
 
-  # shellcheck disable=SC2016 # Single quotes intentional: $1 to $4 and the options from $5 on are positional args inside bash -c
+  # shellcheck disable=SC2016 # Single quotes intentional: $1 to $3 and the options from $4 on are positional args inside bash -c
   if ! timeout 60 bash -c \
-      'until "$4" "${@:5}" ping -h "$1" -P "$2" -u "$3" >/dev/null 2>&1
+      'until "$3" "${@:4}" ping -h "$1" -P "$2" >/dev/null 2>&1
        do sleep 3
        done' \
-      -- "${database_host}" "${database_port}" "${database_user}" "${admin_client}" "${tls_options[@]}"; then
+      -- "${database_host}" "${database_port}" "${admin_client}" "${tls_options[@]}"; then
     common::die "Unable to connect to the database at ${database_host}:${database_port}. Exiting."
   fi
 
