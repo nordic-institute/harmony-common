@@ -197,19 +197,10 @@ config_or_empty() {
 }
 
 prompt_debconf_value() {
-  local template="$1" dropin_var="$2" initial="${3:-}" priority="${4:-high}"
+  local template="$1" dropin_var="$2" priority="${3:-high}"
 
   local existing
   existing="$(config_or_empty "${dropin_var}")" || exit 1
-
-  db_get "${template}"
-  if [[ -z "${RET:-}" ]]; then
-    if [[ -n "${existing}" ]]; then
-      db_set "${template}" "${existing}"
-    elif [[ -n "${initial}" ]]; then
-      db_set "${template}" "${initial}"
-    fi
-  fi
 
   [[ "${IS_UPGRADE}" == true && -n "${existing}" ]] && return 0
 
@@ -315,15 +306,15 @@ configure_debconf() {
     db_priority=medium
     db_title "Harmony SMP - Database (advanced)"
     if [[ "${is_reconf}" == true ]]; then
-      prompt_debconf_value harmony-smp/database-type HARMONY_DB_TYPE "" medium
+      prompt_debconf_value harmony-smp/database-type HARMONY_DB_TYPE medium
     fi
   else
     prompt_debconf_value harmony-smp/database-type HARMONY_DB_TYPE
   fi
 
   db_beginblock
-  prompt_debconf_value harmony-smp/database-port HARMONY_DB_PORT "" "${db_priority}"
-  prompt_debconf_value harmony-smp/database-schema HARMONY_DB_SCHEMA "" "${db_priority}"
+  prompt_debconf_value harmony-smp/database-port HARMONY_DB_PORT "${db_priority}"
+  prompt_debconf_value harmony-smp/database-schema HARMONY_DB_SCHEMA "${db_priority}"
   db_endblock
   db_go
 
@@ -334,7 +325,7 @@ configure_debconf() {
 
   db_subst harmony-smp/database-user db_schema "${db_schema}"
   db_beginblock
-  prompt_debconf_value harmony-smp/database-user HARMONY_DB_USER "" "${db_priority}"
+  prompt_debconf_value harmony-smp/database-user HARMONY_DB_USER "${db_priority}"
 
   local db_password_secret
   get_secret HARMONY_DB_PASSWORD db_password_secret
