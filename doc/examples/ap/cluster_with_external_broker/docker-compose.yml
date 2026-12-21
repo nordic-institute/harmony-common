@@ -36,6 +36,9 @@ services:
       - HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.56\.10
       - HARMONY_NODE_ID=luke
       - HARMONY_BROKER_HOST=harmony-broker
+      # The broker of this example serves neither messaging nor JMX under TLS.
+      - HARMONY_BROKER_TLS_MODE=disabled
+      - HARMONY_BROKER_JMX_TLS_MODE=disabled
       - HARMONY_BROKER_NAME=broker
       - HARMONY_BROKER_USER=admin
       - HARMONY_BROKER_PASSWORD=changeme
@@ -68,6 +71,9 @@ services:
       - HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.56\.10
       - HARMONY_NODE_ID=leia
       - HARMONY_BROKER_HOST=harmony-broker
+      # The broker of this example serves neither messaging nor JMX under TLS.
+      - HARMONY_BROKER_TLS_MODE=disabled
+      - HARMONY_BROKER_JMX_TLS_MODE=disabled
       - HARMONY_BROKER_NAME=broker
       - HARMONY_BROKER_USER=admin
       - HARMONY_BROKER_PASSWORD=changeme

@@ -52,6 +52,8 @@ This will:
 
 TLS is terminated at Nginx. Both Harmony AP nodes explicitly set `HARMONY_SERVER_TLS_MODE=offloaded` to serve plain HTTP on port 8080, matching the Nginx upstreams.
 
+The ActiveMQ broker of this example serves neither its messaging connection nor its JMX management channel under TLS, so both nodes declare `HARMONY_BROKER_TLS_MODE=disabled` and `HARMONY_BROKER_JMX_TLS_MODE=disabled`. Without those lines a node verifies the certificate and host name of an external broker on both channels, which is the default.
+
 Each node runs a member of the distributed cache. `HARMONY_CACHE_DISTRIBUTED_MEMBERS` names both nodes by their service names, so the two members form one cache. Its default, `127.0.0.1`, serves a single node only.
 
 Nginx has the fixed address `10.89.56.10` on this example's `10.89.56.0/24` network. Both nodes enable forwarded headers and set `HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.56\.10`. This Java regular expression matches only Nginx's address, not every private address or a CIDR range. Nginx overwrites the forwarded headers before sending each request to the nodes, so a node records the client's address in its access log and not the address of Nginx. If this subnet overlaps another network in your environment, change the Compose subnet, Nginx address and both escaped patterns together.
