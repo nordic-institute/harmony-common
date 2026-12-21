@@ -29,6 +29,7 @@ services:
       - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
       - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
       - HARMONY_CLUSTER_ENABLED=true
+      - HARMONY_CACHE_DISTRIBUTED_MEMBERS=harmony-ap-luke,harmony-ap-leia
       # Nginx terminates TLS and reaches this node over HTTP on 8080. Trust only
       # its fixed address and the headers nginx.conf overwrites.
       - HARMONY_SERVER_TLS_MODE=offloaded
@@ -61,6 +62,7 @@ services:
       - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
       - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
       - HARMONY_CLUSTER_ENABLED=true
+      - HARMONY_CACHE_DISTRIBUTED_MEMBERS=harmony-ap-luke,harmony-ap-leia
       # Nginx terminates TLS and reaches this node over HTTP on 8080. Trust only
       # its fixed address and the headers nginx.conf overwrites.
       - HARMONY_SERVER_TLS_MODE=offloaded

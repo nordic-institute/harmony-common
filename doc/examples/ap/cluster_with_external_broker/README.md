@@ -52,6 +52,8 @@ This will:
 
 TLS is terminated at Nginx. Both Harmony AP nodes explicitly set `HARMONY_SERVER_TLS_MODE=offloaded` to serve plain HTTP on port 8080, matching the Nginx upstreams.
 
+Each node runs a member of the distributed cache. `HARMONY_CACHE_DISTRIBUTED_MEMBERS` names both nodes by their service names, so the two members form one cache. Its default, `127.0.0.1`, serves a single node only.
+
 Nginx has the fixed address `10.89.56.10` on this example's `10.89.56.0/24` network. Both nodes enable forwarded headers and set `HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.56\.10`. This Java regular expression matches only Nginx's address, not every private address or a CIDR range. Nginx overwrites the forwarded headers before sending each request to the nodes, so a node records the client's address in its access log and not the address of Nginx. If this subnet overlaps another network in your environment, change the Compose subnet, Nginx address and both escaped patterns together.
 
 `X-Forwarded-Port` is explicitly 8443 to match the Compose publication `8443:443`, so the addresses a node publishes, such as the endpoint address in the WSDL of the WS plugin, name the port callers reach. If you change the public port, change both the Compose mapping and `X-Forwarded-Port` in `nginx.conf`.
