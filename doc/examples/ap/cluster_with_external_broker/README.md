@@ -12,6 +12,7 @@ This environment demonstrates how to:
 2. Run two instances of the Harmony-AP service in clustered mode.
 3. Connect the service cluster to a MySQL database and an ActiveMQ broker.
 4. Use Nginx as a reverse proxy, providing both stateless and sticky-session routing.
+5. Give the nodes the client's address and the public port, through the forwarded headers Nginx sets.
 
 All components are orchestrated using Docker Compose.
 
@@ -48,6 +49,12 @@ This will:
 - Generate a private key and a self-signed certificate with the alias `harmony-ap`
 - Export a PKCS#12 keystore
 - Base64-encode the keystore into the `.env` file (used by the Harmony-AP containers)
+
+TLS is terminated at Nginx. Both Harmony AP nodes explicitly set `HARMONY_SERVER_TLS_MODE=offloaded` to serve plain HTTP on port 8080, matching the Nginx upstreams.
+
+Nginx has the fixed address `10.89.56.10` on this example's `10.89.56.0/24` network. Both nodes enable forwarded headers and set `HARMONY_HTTP_FORWARDED_HEADERS_TRUSTED_PROXY_PATTERN=10\.89\.56\.10`. This Java regular expression matches only Nginx's address, not every private address or a CIDR range. Nginx overwrites the forwarded headers before sending each request to the nodes, so a node records the client's address in its access log and not the address of Nginx. If this subnet overlaps another network in your environment, change the Compose subnet, Nginx address and both escaped patterns together.
+
+`X-Forwarded-Port` is explicitly 8443 to match the Compose publication `8443:443`, so the addresses a node publishes, such as the endpoint address in the WSDL of the WS plugin, name the port callers reach. If you change the public port, change both the Compose mapping and `X-Forwarded-Port` in `nginx.conf`.
 
 ### 2. Launch the Stack
 
