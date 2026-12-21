@@ -12,10 +12,10 @@
 
     <broker useJmx="true" brokerName="gandalf" persistent="true" schedulerSupport="true" dataDirectory="/var/opt/apache-activemq" tmpDataDirectory="/var/tmp" useShutdownHook="false" >
         <managementContext>
-            <managementContext createConnector="true" connectorPort="1199"/>
+            <managementContext createConnector="false"/>
         </managementContext>
         <transportConnectors>
-            <transportConnector uri="tcp://harmony-broker-gandalf:61616" disableAsyncDispatch="true"/>
+            <transportConnector uri="ssl://harmony-broker-gandalf:61617" disableAsyncDispatch="true"/>
         </transportConnectors>
         <persistenceAdapter>
             <kahaDB directory="/var/opt/apache-activemq/work/kahadb" />

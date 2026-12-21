@@ -50,8 +50,13 @@ This will:
 - Export a PKCS#12 keystore
 - Base64-encode the keystore into the `.env` file (used by the Harmony-AP containers)
 - Generate a certificate authority and a certificate for the ActiveMQ brokers, signed by it
+- Export the brokers' PKCS#12 keystore
 
 TLS is terminated at Nginx. Both Harmony AP nodes explicitly set `HARMONY_SERVER_TLS_MODE=offloaded` to serve plain HTTP on port 8080, matching the Nginx upstreams.
+
+The ActiveMQ brokers of this example serve their messaging connection and their JMX management channel under TLS. `generate-tls.sh` creates a certificate authority and one certificate that names both brokers. Each broker reads it from the keystore `ACTIVEMQ_SSL_OPTS` names, and both nodes trust the authority through `HARMONY_BROKER_TLS_CA_PATH` and `HARMONY_BROKER_JMX_TLS_CA_PATH`. Neither node declares `HARMONY_BROKER_TLS_MODE` or `HARMONY_BROKER_JMX_TLS_MODE`: a node verifies the certificate and host name of an external broker on both channels, which is the default.
+
+The messaging connector of each broker listens on 61617, which `HARMONY_BROKER_PORT` names. JMX is served by the management agent of the broker's JVM, configured in `ACTIVEMQ_SUNJMX_START`, and each `activemq-*.xml` leaves ActiveMQ's own JMX connector off, as ActiveMQ's stock configuration does. The agent authenticates the account of `ACTIVEMQ_JMX_USER`, which both nodes present through `HARMONY_BROKER_JMX_USER` and `HARMONY_BROKER_JMX_PASSWORD`. It refuses a password file that other users can read, so each broker restricts that file before it starts.
 
 Each node runs a member of the distributed cache. `HARMONY_CACHE_DISTRIBUTED_MEMBERS` names both nodes by their service names, so the two members form one cache. Its default, `127.0.0.1`, serves a single node only.
 
