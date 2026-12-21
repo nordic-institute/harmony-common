@@ -122,7 +122,7 @@ services:
       - HARMONY_DB_TLS_MODE=preferred
       - HARMONY_DB_SCHEMA=harmony_ap
       - HARMONY_DB_PASSWORD=dbpassword
-      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=admin-password-changeme
       - HARMONY_DISCOVERY_ENABLED=false
       - HARMONY_IDENTITY_KEY_ALIAS=org1_gw
       - HARMONY_TLS_FQDN=harmony-ap

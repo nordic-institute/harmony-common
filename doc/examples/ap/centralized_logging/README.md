@@ -82,7 +82,9 @@ Docker Compose will create and start:
   - Password: value of `ELASTIC_PASSWORD`, default is `elasticchangeme`
 - Harmony AP Admin UI: https://localhost:8443
   - Username: `harmony`
-  - Password: `changeme`
+  - Password: `admin-password-changeme`
+
+The Harmony AP password is the value of `HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD` in `docker-compose.yml`.
 
 Logs will be available in Kibana through the Discover app. This is the direct link: http://localhost:5601/app/discover.
 

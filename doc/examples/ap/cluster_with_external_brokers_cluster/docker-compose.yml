@@ -21,7 +21,7 @@ services:
       # The database of this example serves no certificate the node can verify.
       - HARMONY_DB_TLS_MODE=preferred
       - HARMONY_DB_PASSWORD=changeme
-      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=admin-password-changeme
       - HARMONY_IDENTITY_KEY_ALIAS=harmony-ap
       - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
       - HARMONY_TLS_KEYSTORE_PASSWORD=changeme
@@ -48,7 +48,7 @@ services:
       # The database of this example serves no certificate the node can verify.
       - HARMONY_DB_TLS_MODE=preferred
       - HARMONY_DB_PASSWORD=changeme
-      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=changeme
+      - HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD=admin-password-changeme
       - HARMONY_IDENTITY_KEY_ALIAS=harmony-ap
       - HARMONY_TLS_KEYSTORE_B64=${HARMONY_TLS_KEYSTORE_B64}
       - HARMONY_TLS_KEYSTORE_PASSWORD=changeme

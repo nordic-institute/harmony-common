@@ -72,7 +72,9 @@ Both nodes can be started at the same time. They coordinate their first start be
 
 Navigate to `https://localhost:8443/` to access the Harmony AP admin UI. The credentials to log in are:
 - **Username:** `harmony`
-- **Password:** `changeme`
+- **Password:** `admin-password-changeme`
+
+The password is the value of `HARMONY_AUTH_CONSOLE_ADMIN_PASSWORD` in `docker-compose.yml`.
 
 ## Tear Down
 
