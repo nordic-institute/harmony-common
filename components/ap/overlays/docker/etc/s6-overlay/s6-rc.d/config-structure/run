@@ -1,72 +1,77 @@
 #!/command/with-contenv bash
-set -euo pipefail
+# shellcheck shell=bash
+set -Eeuo pipefail
 
-# shellcheck disable=SC2034 # Used in sourced scripts
-readonly STAGE="config-structure"
+readonly COMMON_STAGE="config-structure"
 
-source /usr/lib/harmony-ap/lib/harmony-common
+# shellcheck source=components/shared/overlays/docker/usr/lib/component/lib/harmony-docker-directories
+source /usr/lib/harmony-ap/lib/harmony-docker-directories || exit 1
+
+trap common::report_errexit ERR
 
 verify_permissions() {
-  local HAS_PERMISSION_ISSUE=0
+  local has_permission_issue=0
 
-  [[ -r "$HARMONY_HOME" ]] || {
-    log WARN "HARMONY_HOME='$HARMONY_HOME' is not readable"
-    HAS_PERMISSION_ISSUE=1
+  [[ -r "${HARMONY_HOME_DIR}" ]] || {
+    common::log WARN "HARMONY_HOME_DIR='${HARMONY_HOME_DIR}' is not readable"
+    has_permission_issue=1
   }
 
-  [[ -w "$HARMONY_BASE" ]] || {
-    log WARN "HARMONY_BASE='$HARMONY_BASE' is not writable"
-    HAS_PERMISSION_ISSUE=1
+  [[ -w "${HARMONY_DATA_DIR}" ]] || {
+    common::log WARN "HARMONY_DATA_DIR='${HARMONY_DATA_DIR}' is not writable"
+    has_permission_issue=1
   }
 
-  if (( HAS_PERMISSION_ISSUE )); then
-    log WARN "Potential file permission issues detected. See documentation:"
-    log WARN "  https://github.com/nordic-institute/harmony-common/blob/main/doc/harmony-ap_docker_installation_guide.md#3211-distributed-file-systems#33-file-permissions-and-user-considerations"
+  if (( has_permission_issue )); then
+    common::log WARN "Potential file permission issues detected. See documentation:"
+    common::log WARN "  https://github.com/nordic-institute/harmony-common/blob/main/doc/harmony-ap_docker_installation_guide.md#33-file-permissions-and-user-considerations"
   fi
 }
 
 create_required_directories() {
   local directories=(
-    "$HARMONY_BASE/tomcat"
-    "$HARMONY_BASE/cluster"
-    "$HARMONY_ADDONS/plugins"
-    "$HARMONY_ADDONS/plugins/lib"
-    "$HARMONY_ADDONS/extensions"
-    "$HARMONY_ADDONS/extensions/lib"
-    "$HARMONY_SECURITY"
-    "$HARMONY_SECURITY/certs"
-    "$HARMONY_CONFIG/policies"
-    "$ACTIVEMQ_WORK_DIR"
-    "$TOMCAT_WORK_DIR"
-    "$TOMCAT_TEMP_DIR"
-    "$LOG_DIR"
+    "${HARMONY_RUNTIME_DIR}"
+    "${HARMONY_DATA_DIR}/tomcat"
+    "${HARMONY_SECURITY_DIR}"
+    "${HARMONY_SECURITY_DIR}/certs"
+    "${HARMONY_SECURITY_DIR}/credentials"
+    "${HARMONY_CONFIG_DIR}/policies"
+    "${HARMONY_BROKER_WORK_DIR}"
+    "${HARMONY_SERVER_WORK_DIR}"
+    "${HARMONY_SERVER_TEMP_DIR}"
+    "${HARMONY_SERVER_ACCESS_LOG_DIR}"
+    "${HARMONY_CACHE_DIR}"
   )
+
+  if [[ "${HARMONY_EARCHIVE_ENABLED}" == "true" ]]; then
+    directories+=("${HARMONY_EARCHIVE_STORAGE_DIR}")
+  fi
 
   local dir
   for dir in "${directories[@]}"; do
-    install -d -m 0750 "$dir"
+    docker_directories::prepare_service_directory "${dir}"
   done
 }
 
 create_required_symlinks() {
-  local tomcat_conf_link="$HARMONY_BASE/tomcat/conf"
+  local tomcat_conf_link="${HARMONY_DATA_DIR}/tomcat/conf"
 
-  if [ ! -e "$tomcat_conf_link" ]; then
-    ln -s "$HARMONY_CONFIG/tomcat" "$tomcat_conf_link"
-    log DEBUG "Created symlink: $tomcat_conf_link to $HARMONY_CONFIG/tomcat"
+  if [[ ! -e "${tomcat_conf_link}" ]]; then
+    ln -sfT "${HARMONY_CONFIG_DIR}/tomcat" "${tomcat_conf_link}"
+    common::log DEBUG "Created symlink: ${tomcat_conf_link} to ${HARMONY_CONFIG_DIR}/tomcat"
   fi
 
-  link_directory_defaults "/usr/share/harmony-ap/policies" "${HARMONY_CONFIG}/policies" "default policy"
+  common::link_directory_defaults "/usr/share/harmony-ap/policies" "${HARMONY_CONFIG_DIR}/policies" "default policy"
 }
 
 config_structure() {
-  log DEBUG "Started"
+  common::log DEBUG "Started"
 
   verify_permissions
   create_required_directories
   create_required_symlinks
 
-  log DEBUG "Done"
+  common::log DEBUG "Done"
 }
 
 config_structure

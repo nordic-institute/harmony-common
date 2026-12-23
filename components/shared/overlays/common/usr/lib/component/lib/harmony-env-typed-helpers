@@ -1,0 +1,55 @@
+#!/bin/bash
+
+[[ -n "${LIB_TYPED_HELPERS_INCLUDED:-}" ]] && return 0
+readonly LIB_TYPED_HELPERS_INCLUDED=1
+
+typed_helpers::normalize_byte_size() {
+  local raw="$1" var_name="${2:-<value>}"
+  [[ -n "${raw}" ]] || { printf '%s' ""; return 0; }
+
+  local trimmed="${raw#"${raw%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  local LC_ALL=C
+  local num unit factor bound
+  if [[ "${trimmed}" =~ ^([0-9]+)(\ ?(KiB|MiB|GiB))?$ ]]; then
+    num="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[3]}"
+  else
+    common::die "Invalid ${var_name}: '${raw}' (expected integer bytes or a KiB, MiB or GiB suffix, for example 30MiB)."
+  fi
+  num="${num#"${num%%[!0]*}"}"
+  num="${num:-0}"
+  case "${unit}" in
+    '') factor=1; bound=9223372036854775807 ;;
+    KiB) factor=1024; bound=9007199254740991 ;;
+    MiB) factor=1048576; bound=8796093022207 ;;
+    GiB) factor=1073741824; bound=8589934591 ;;
+    *) common::die "Unknown byte size unit '${unit}'." ;;
+  esac
+  # shellcheck disable=SC2071 # equal-length decimal strings compared before arithmetic can overflow
+  if (( ${#num} > ${#bound} )) || \
+     { (( ${#num} == ${#bound} )) && [[ "${num}" > "${bound}" ]]; }; then
+    common::die "Invalid ${var_name}: '${raw}' exceeds the supported byte size."
+  fi
+  printf '%s' "$(( 10#${num} * factor ))"
+}
+
+typed_helpers::normalize_enum_case() {
+  local raw="$1" target_case="${2:-upper}"
+  [[ -n "${raw}" ]] || { printf '%s' ""; return 0; }
+
+  case "${target_case}" in
+    upper) printf '%s' "${raw^^}" ;;
+    lower) printf '%s' "${raw,,}" ;;
+    *) common::die "typed_helpers::normalize_enum_case: invalid target_case '${target_case}' (expected upper|lower)" ;;
+  esac
+}
+
+typed_helpers::normalize_path() {
+  local value="$1"
+  while [[ "${value}" == *//* ]]; do
+    value="${value//\/\//\/}"
+  done
+  [[ "${value}" == "/" ]] || value="${value%/}"
+  printf '%s' "${value}"
+}

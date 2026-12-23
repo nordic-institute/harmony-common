@@ -1,0 +1,47 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+
+readonly COMMON_STAGE="init-materialize"
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source /usr/lib/harmony-smp/lib/harmony-common || exit 1
+
+trap common::report_errexit ERR
+
+materialize_logback() {
+  if [[ -n "${HARMONY_LOGBACK_CONFIG_B64:-}" ]]; then
+    common::decode_base64_to_file "${HARMONY_LOGBACK_CONFIG_B64}" "${HARMONY_LOGBACK_CONFIG_PATH}"
+    common::log INFO "Logback from operator Base64, materialized at ${HARMONY_LOGBACK_CONFIG_PATH} (shipped /etc default not in use)"
+  elif [[ -f "${HARMONY_LOGBACK_CONFIG_PATH}" ]]; then
+    common::log DEBUG "Using existing Logback configuration at ${HARMONY_LOGBACK_CONFIG_PATH}"
+  else
+    common::die "Logback configuration not found at '${HARMONY_LOGBACK_CONFIG_PATH}'"
+  fi
+
+  common::log INFO "Logback configured at: ${HARMONY_LOGBACK_CONFIG_PATH}"
+}
+
+materialize_stores() {
+  common::materialize_store_payload "${HARMONY_TLS_KEYSTORE_B64:-}"   "${HARMONY_TLS_KEYSTORE_PATH}"   "TLS keystore"
+  common::materialize_store_payload "${HARMONY_TLS_TRUSTSTORE_B64:-}" "${HARMONY_TLS_TRUSTSTORE_PATH}" "TLS truststore"
+}
+
+materialize_db_tls_ca() {
+  [[ -n "${HARMONY_DB_TLS_CA_B64:-}" ]] || return 0
+
+  common::decode_base64_to_file "${HARMONY_DB_TLS_CA_B64}" "${HARMONY_DB_TLS_CA_PATH}"
+  common::log INFO "Database CA from operator Base64, materialized at ${HARMONY_DB_TLS_CA_PATH} (a file at the configured path not in use)"
+}
+
+init_materialize() {
+  common::log DEBUG "Started"
+
+  materialize_logback
+  materialize_stores
+  materialize_db_tls_ca
+
+  common::log DEBUG "Done"
+}
+
+init_materialize

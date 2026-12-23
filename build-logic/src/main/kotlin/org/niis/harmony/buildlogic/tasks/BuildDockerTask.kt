@@ -22,6 +22,7 @@ import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import org.niis.harmony.buildlogic.internal.Mappers
+import org.niis.harmony.buildlogic.internal.utils.DockerBuildContract
 import org.niis.harmony.buildlogic.models.DockerBuildMarker
 import org.niis.harmony.buildlogic.models.DockerOutputMode
 import org.niis.harmony.buildlogic.models.PullPolicy
@@ -74,6 +75,9 @@ abstract class BuildDockerTask @Inject constructor(
   abstract val pullPolicy: Property<PullPolicy>
 
   @get:Input
+  abstract val cacheEnabled: Property<Boolean>
+
+  @get:Input
   abstract val vcsRevision: Property<String>
 
   @get:Input
@@ -118,7 +122,8 @@ abstract class BuildDockerTask @Inject constructor(
     val buildArgs: Map<String, String>,
     val sourceDateEpoch: Long,
     val provenanceEnabled: Boolean,
-    val pullPolicy: PullPolicy
+    val pullPolicy: PullPolicy,
+    val cacheEnabled: Boolean
   )
 
   private data class DockerBuildResult(
@@ -139,7 +144,7 @@ abstract class BuildDockerTask @Inject constructor(
       """.trimIndent()
     }
 
-    validateDockerfileCopies()
+    validateDockerfileSources()
 
     val buildSpec = createBuildSpec()
 
@@ -154,35 +159,14 @@ abstract class BuildDockerTask @Inject constructor(
     logger.lifecycle("Successfully built Docker image. Marker at: {}", markerFile.get().asFile.absolutePath)
   }
 
-  private fun validateDockerfileCopies() {
-    val dockerfileFile = dockerfile.get().asFile
+  private fun validateDockerfileSources() {
     val stagingRoot = dockerContext.get().asFile
 
-    val copyStatements = dockerfileFile.readLines()
-      .filter { it.trim().startsWith("COPY") && !it.contains("--from=") }
-      .mapNotNull { line ->
-        val parts = line.trim().split(Regex("\\s+"))
-          .filter { !it.startsWith("--") && it != "COPY" }
-
-        if (parts.size >= 2) {
-          val source = parts[0].removeSuffix("/").split("*").first()
-          if (source.isNotBlank() && !source.startsWith("\$") && !source.startsWith("/")) {
-            source
-          } else null
-        } else null
-      }
-
-    val missingPaths = copyStatements.filter { path ->
-      !stagingRoot.resolve(path).exists()
-    }
-
-    check(missingPaths.isEmpty()) {
-      """
-      Dockerfile COPY statements reference paths that don't exist in staging:
-      ${missingPaths.joinToString("\n") { "  - $it" }}
-      Ensure manifest.yml generates these paths or update Dockerfile
-      """.trimIndent()
-    }
+    val inventory = DockerBuildContract.localDockerfileSources(
+      dockerfile.get().asFile.readLines(),
+      platforms.get(),
+      stagingRoot
+    )
 
     val stagingDirectories = stagingRoot.listFiles()
       ?.filter { it.isDirectory }
@@ -191,13 +175,12 @@ abstract class BuildDockerTask @Inject constructor(
       ?.toSet()
       ?: emptySet()
 
-    val declaredPaths = copyStatements.toSet()
-    val undeclaredPaths = stagingDirectories - declaredPaths
+    val undeclaredPaths = stagingDirectories - inventory.topLevelDirectories
 
     if (undeclaredPaths.isNotEmpty()) {
       logger.warn(
         """
-        Staging directories not declared in Dockerfile COPY statements:
+        Staging directories not declared in Dockerfile local sources:
         ${undeclaredPaths.sorted().joinToString("\n") { "  - $it" }}
         These directories will NOT be included in the Docker image.
         """.trimIndent()
@@ -205,7 +188,7 @@ abstract class BuildDockerTask @Inject constructor(
     }
 
     logger.info(
-      "Validated Dockerfile COPY statements: ${copyStatements.size} paths declared, ${missingPaths.size} missing, ${undeclaredPaths.size} undeclared"
+      "Validated Dockerfile local sources: ${inventory.paths.size} paths declared, ${undeclaredPaths.size} undeclared"
     )
   }
 
@@ -253,10 +236,10 @@ abstract class BuildDockerTask @Inject constructor(
         PullPolicy.IF_NOT_PRESENT -> { /* buildx default behavior */ }
         PullPolicy.NEVER -> add("--pull=false")
       }
+      addAll(DockerBuildContract.buildkitCacheArguments(spec.cacheEnabled))
 
       when (spec.outputMode) {
         DockerOutputMode.LOAD -> add("--load")
-        DockerOutputMode.PUSH -> add("--push")
         DockerOutputMode.TAR -> {
           require(spec.outputPath != null) { "TAR output mode requires output path" }
           addAll(listOf("--output", "type=tar,dest=${spec.outputPath.absolutePath}"))
@@ -317,10 +300,11 @@ abstract class BuildDockerTask @Inject constructor(
         "VERSION" to version.get(),
         "VCS_REVISION" to vcsRevision.get(),
         "BUILD_NUMBER" to buildNumber.get().toString()
-      ),
+      ) + DockerBuildContract.baseImageBuildArguments(baseImageDigests.get()),
       sourceDateEpoch = sourceDateEpoch.get(),
       provenanceEnabled = provenanceEnabled.get(),
-      pullPolicy = pullPolicy.get()
+      pullPolicy = pullPolicy.get(),
+      cacheEnabled = cacheEnabled.get()
     )
   }
 

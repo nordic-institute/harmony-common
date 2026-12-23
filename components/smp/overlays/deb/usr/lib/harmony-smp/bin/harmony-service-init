@@ -1,0 +1,71 @@
+#!/bin/bash
+
+set -Eeuo pipefail
+umask 0027
+
+# shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+source /usr/lib/harmony-smp/lib/harmony-deb || exit 1
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-material
+source /usr/lib/harmony-smp/lib/harmony-material || exit 1
+
+trap common::report_errexit ERR
+
+trap material::lock_release EXIT
+trap 'common::resignal TERM' TERM
+
+readonly COMMON_STAGE="service-init"
+
+deb::base64_payload_channel() {
+  case "$1" in
+    HARMONY_IDENTITY_KEYSTORE_B64)
+      printf 'place the keystore file on this host and point HARMONY_IDENTITY_KEYSTORE_PATH at it' ;;
+    HARMONY_IDENTITY_TRUSTSTORE_B64)
+      printf 'place the truststore file on this host and point HARMONY_IDENTITY_TRUSTSTORE_PATH at it' ;;
+    HARMONY_TLS_KEYSTORE_B64)
+      printf 'place the keystore file on this host and point HARMONY_TLS_KEYSTORE_PATH at it' ;;
+    HARMONY_TLS_TRUSTSTORE_B64)
+      printf 'place the truststore file on this host and point HARMONY_TLS_TRUSTSTORE_PATH at it' ;;
+    HARMONY_LOGBACK_CONFIG_B64)
+      printf "edit '%s'" "${HARMONY_LOGBACK_CONFIG_PATH}" ;;
+    HARMONY_DB_TLS_CA_B64)
+      deb::db_tls_payload_channel "$1" ;;
+    *) common::die "Unknown base64 payload variable '${1}'." ;;
+  esac
+}
+
+provision_security_material() {
+  material::resolve_tls_cert_identity
+
+  material::run_provisioner \
+    "/usr/lib/harmony-smp/webapps/ROOT/WEB-INF/lib/*" \
+    eu.europa.ec.edelivery.smp.security.material.HarmonyTlsMaterialTool \
+    --tls-dn "${HARMONY_TLS_CERT_DN}" \
+    --tls-san "${HARMONY_TLS_CERT_SAN}"
+}
+
+service_init() {
+  [[ ! -f "${DEB_MIGRATION_MARKER_FILE}" ]] \
+    || common::die "Refusing to start: this installation holds a ${DEB_PACKAGE} 2.x configuration that has not been migrated. Run sudo /usr/lib/${DEB_PACKAGE}/bin/harmony-migrate, then start the service."
+
+  common::log DEBUG "Started"
+
+  deb::settle_java_runtime
+
+  local -a floor_pointers=()
+  deb::derive_floor_pointers floor_pointers
+  common::resolve_component_env smp "${floor_pointers[*]}"
+  deb::require_jq_for_json_logging
+  deb::refuse_base64_payloads \
+    HARMONY_IDENTITY_KEYSTORE_B64 HARMONY_IDENTITY_TRUSTSTORE_B64 \
+    HARMONY_TLS_KEYSTORE_B64 HARMONY_TLS_TRUSTSTORE_B64 \
+    HARMONY_LOGBACK_CONFIG_B64 \
+    HARMONY_DB_TLS_CA_B64
+  deb::prepare_service_directory "${HARMONY_SERVER_TEMP_DIR}" HARMONY_SERVER_TEMP_DIR
+  common::wait_for_resolved_database
+
+  material::provision_under_lock provision_security_material
+
+  common::log DEBUG "Done"
+}
+
+service_init

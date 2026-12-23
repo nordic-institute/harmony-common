@@ -9,7 +9,7 @@ class ProcessRunnerTest {
 
   @Test
   fun `captures stdout from successful process`() {
-    val result = ProcessRunner.execute(listOf("bash", "-lc", "printf 'hello'"))
+    val result = ProcessRunner.execute(listOf("bash", "-c", "printf 'hello'"))
 
     assertTrue(result.isSuccess)
     assertEquals("hello", result.stdout.trim())
@@ -20,7 +20,7 @@ class ProcessRunnerTest {
 
   @Test
   fun `propagates non-zero exit codes`() {
-    val result = ProcessRunner.execute(listOf("bash", "-lc", "echo error >&2; exit 42"))
+    val result = ProcessRunner.execute(listOf("bash", "-c", "echo error >&2; exit 42"))
 
     assertFalse(result.isSuccess)
     assertEquals(42, result.exitCode)
@@ -31,7 +31,7 @@ class ProcessRunnerTest {
   @Test
   fun `marks process as timed out`() {
     val result = ProcessRunner.execute(
-      command = listOf("bash", "-lc", "sleep 2"),
+      command = listOf("bash", "-c", "sleep 2"),
       timeoutSeconds = 1
     )
 

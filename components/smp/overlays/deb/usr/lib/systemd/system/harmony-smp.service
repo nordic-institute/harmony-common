@@ -1,40 +1,43 @@
 [Unit]
 Description=Harmony eDelivery Access - SMP
-After=network-online.target mysql.service
+After=network-online.target mysql.service mariadb.service
 Wants=network-online.target
 
 [Service]
-Type=forking
+Type=exec
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 TasksMax=infinity
 
-PIDFile=/run/harmony-smp/harmony-smp.pid
+RuntimeDirectory=harmony-smp
+RuntimeDirectoryMode=0750
 
-Environment=CATALINA_PID=/run/harmony-smp/harmony-smp.pid
-Environment=CATALINA_TMPDIR=/var/tmp
-Environment=CATALINA_HOME=/usr/lib/harmony-smp/tomcat
-Environment=CATALINA_BASE=/var/lib/harmony-smp/tomcat
-Environment=CATALINA_OUT=/var/log/harmony-smp/catalina.out
+# Every JVM decodes its environment and its arguments with the process locale.
+# LC_ALL, not LANG, so a host locale not generated cannot pull it to ASCII.
+Environment=LC_ALL=C.UTF-8
 
-EnvironmentFile=-/var/lib/harmony-smp/security/secrets.env
+ExecStartPre=/usr/lib/harmony-smp/bin/harmony-service-init
 
-ExecStart=/usr/lib/harmony-smp/tomcat/bin/startup.sh
-ExecStop=/usr/lib/harmony-smp/tomcat/bin/shutdown.sh 15
+ExecStart=/usr/lib/harmony-smp/bin/harmony-service-launch
+
+SyslogIdentifier=harmony-smp
+
+ExecStartPost=/usr/lib/harmony-smp/bin/harmony-service-ready
 
 User=harmony-smp
 Group=harmony-smp
-UMask=0007
-TimeoutStartSec=120
-TimeoutStopSec=60
+UMask=0027
+TimeoutStartSec=300
+TimeoutStopSec=120
 RestartSec=30
 Restart=on-failure
+# On SIGTERM the JVM exits with 143, which is the clean status of a stop.
 SuccessExitStatus=143
 
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/run/harmony-smp /var/lib/harmony-smp /var/log/harmony-smp
+ReadWritePaths=/var/lib/harmony-smp /var/log/harmony-smp
 
 [Install]
 WantedBy=multi-user.target

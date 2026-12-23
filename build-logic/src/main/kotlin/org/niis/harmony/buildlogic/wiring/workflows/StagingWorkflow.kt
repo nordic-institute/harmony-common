@@ -12,11 +12,13 @@ import org.niis.harmony.buildlogic.internal.utils.ManifestParser
 import org.niis.harmony.buildlogic.internal.utils.toTaskName
 import org.niis.harmony.buildlogic.models.ArtifactReference
 import org.niis.harmony.buildlogic.models.ComponentConfig
+import org.niis.harmony.buildlogic.models.ComponentReference
 import org.niis.harmony.buildlogic.models.Manifest
 import org.niis.harmony.buildlogic.models.ManifestReference
 import org.niis.harmony.buildlogic.models.ProjectReference
 import org.niis.harmony.buildlogic.models.Scope
 import org.niis.harmony.buildlogic.models.VendorReference
+import org.niis.harmony.buildlogic.models.VendorSource
 import org.niis.harmony.buildlogic.providers.ManifestFingerprintValueSource
 import org.niis.harmony.buildlogic.tasks.AssembleStagingTask
 import org.niis.harmony.buildlogic.tasks.inputs.AliasedClasspathInput
@@ -27,7 +29,8 @@ import org.niis.harmony.buildlogic.wiring.PluginWiring
 internal data class ContentProviders(
   val artifacts: Provider<List<AliasedClasspathInput>>,
   val vendors: Provider<List<AliasedFileInput>>,
-  val projectPaths: Provider<List<AliasedPathInput>>
+  val projectPaths: Provider<List<AliasedPathInput>>,
+  val componentPaths: Provider<List<AliasedPathInput>>
 )
 
 private data class ManifestInputs(
@@ -102,7 +105,8 @@ private fun resolveManifestInputs(
     ContentProviders(
       artifacts = resolveArtifactInputs(root, component, refsProvider),
       vendors = resolveVendorInputs(root, ctx, component, refsProvider),
-      projectPaths = resolveProjectInputs(root, component, refsProvider)
+      projectPaths = resolveProjectInputs(root, component, refsProvider),
+      componentPaths = resolveComponentInputs(root, component, refsProvider)
     )
 
   val dockerContent = buildContentProviders(applicableRefs(Scope.DOCKER, null))
@@ -138,9 +142,18 @@ private fun resolveVendorInputs(
   refsProvider: Provider<List<ManifestReference>>
 ): Provider<List<AliasedFileInput>> = refsProvider.map { refs ->
   refs.filterIsInstance<VendorReference>().map { ref ->
+    val vendorFile = ctx.vendorResolver(component.name, ref.dependency, ref.classifier)
     root.objects.newInstance(AliasedFileInput::class.java).apply {
       alias.set(ref.alias)
-      file.set(ctx.vendorResolver(component.name, ref.dependency, ref.classifier))
+      file.set(vendorFile.file)
+      when (val source = vendorFile.source) {
+        is VendorSource.Pom -> {
+          versionFromPom.set(true)
+          expectedSha256.set(source.pin.map { it.sha256 })
+          sha256Origin.set(source.sha256Origin)
+        }
+        is VendorSource.Property -> versionFromPom.set(false)
+      }
     }
   }
 }
@@ -151,25 +164,48 @@ private fun resolveProjectInputs(
   refsProvider: Provider<List<ManifestReference>>
 ): Provider<List<AliasedPathInput>> = refsProvider.map { refs ->
   refs.filterIsInstance<ProjectReference>().map { ref ->
-    root.objects.newInstance(AliasedPathInput::class.java).apply {
-      alias.set(ref.path)
-      relBasePath.set(ref.path)
-      val dirProv  = root.layout.projectDirectory.dir(ref.path)
-      val fileProv = root.layout.projectDirectory.file(ref.path)
-      inputs.from(
-        root.providers.provider {
-          val dir = dirProv.asFile
-          val file = fileProv.asFile
-          when {
-            dir.isDirectory -> dirProv.asFileTree
-            file.isFile     -> root.objects.fileCollection().from(file)
-            else -> throw GradleException("Project path '${ref.path}' not found for component '${component.name}'.")
-          }
-        }
+    aliasedPathInput(root, ref.path, root.provider { root.layout.projectDirectory }) {
+      GradleException("Project path '${ref.path}' not found for component '${component.name}'.")
+    }
+  }
+}
+
+private fun resolveComponentInputs(
+  root: Project,
+  component: ComponentConfig,
+  refsProvider: Provider<List<ManifestReference>>
+): Provider<List<AliasedPathInput>> = refsProvider.map { refs ->
+  refs.filterIsInstance<ComponentReference>().map { ref ->
+    aliasedPathInput(root, ref.path, component.compile.repoDir) { repoDir ->
+      GradleException(
+        "Component path '${ref.path}' not found for component '${component.name}' in " +
+          "${repoDir.asFile.absolutePath}."
       )
     }
   }
 }
+
+private fun aliasedPathInput(
+  root: Project,
+  path: String,
+  baseDir: Provider<Directory>,
+  notFound: (baseDir: Directory) -> GradleException
+): AliasedPathInput =
+  root.objects.newInstance(AliasedPathInput::class.java).apply {
+    alias.set(path)
+    relBasePath.set(path)
+    inputs.from(
+      baseDir.map { base ->
+        val dir = base.dir(path)
+        val file = base.file(path)
+        when {
+          dir.asFile.isDirectory -> dir.asFileTree
+          file.asFile.isFile -> root.objects.fileCollection().from(file)
+          else -> throw notFound(base)
+        }
+      }
+    )
+  }
 
 private fun Project.registerAssembleStagingTask(
   component: ComponentConfig,
@@ -201,8 +237,10 @@ private fun Project.registerAssembleStagingTask(
 
     this.vars.set(vars)
     this.artifactClasspath.set(contentProviders.artifacts)
-    this.vendorFiles.set(contentProviders.vendors)
     this.projectPaths.set(contentProviders.projectPaths)
+    this.componentPaths.set(contentProviders.componentPaths)
+    this.componentRepoDir.set(component.compile.repoDir)
+    this.vendorFiles.set(contentProviders.vendors)
 
     this.stagingDir.set(outputDir)
     this.stagingFingerprint.set(fingerprintFile)

@@ -1,40 +1,43 @@
 [Unit]
 Description=Harmony eDelivery Access - Access Point
-After=network-online.target mysql.service
+After=network-online.target mysql.service mariadb.service
 Wants=network-online.target
 
 [Service]
-Type=forking
+Type=exec
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 TasksMax=infinity
 
-PIDFile=/run/harmony-ap/harmony-ap.pid
+RuntimeDirectory=harmony-ap
+RuntimeDirectoryMode=0750
 
-Environment=CATALINA_PID=/run/harmony-ap/harmony-ap.pid
-Environment=CATALINA_TMPDIR=/var/tmp
-Environment=CATALINA_HOME=/usr/lib/harmony-ap/tomcat
-Environment=CATALINA_BASE=/var/lib/harmony-ap/tomcat
-Environment=CATALINA_OUT=/var/log/harmony-ap/catalina.out
+# Every JVM decodes its environment and its arguments with the process locale.
+# LC_ALL, not LANG, so a host locale not generated cannot pull it to ASCII.
+Environment=LC_ALL=C.UTF-8
 
-EnvironmentFile=-/var/lib/harmony-ap/security/secrets.env
+ExecStartPre=/usr/lib/harmony-ap/bin/harmony-service-init
 
-ExecStart=/usr/lib/harmony-ap/tomcat/bin/startup.sh
-ExecStop=/usr/lib/harmony-ap/tomcat/bin/shutdown.sh 15
+ExecStart=/usr/lib/harmony-ap/bin/harmony-service-launch
+
+SyslogIdentifier=harmony-ap
+
+ExecStartPost=/usr/lib/harmony-ap/bin/harmony-service-ready
 
 User=harmony-ap
 Group=harmony-ap
-UMask=0007
-TimeoutStartSec=120
-TimeoutStopSec=60
+UMask=0027
+TimeoutStartSec=300
+TimeoutStopSec=120
 RestartSec=30
 Restart=on-failure
+# On SIGTERM the JVM exits with 143, which is the clean status of a stop.
 SuccessExitStatus=143
 
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/run/harmony-ap /var/lib/harmony-ap /var/log/harmony-ap /usr/local/lib/harmony-ap
+ReadWritePaths=/var/lib/harmony-ap /var/log/harmony-ap
 
 [Install]
 WantedBy=multi-user.target

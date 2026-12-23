@@ -1,0 +1,25 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+set -Eeuo pipefail
+
+readonly COMMON_STAGE="init-database"
+
+# shellcheck source=components/shared/overlays/common/usr/lib/component/lib/harmony-common
+source /usr/lib/harmony-smp/lib/harmony-common || exit 1
+
+trap common::report_errexit ERR
+
+# Large upgrades legitimately migrate for hours, while Liquibase's own default
+# gives up after five minutes
+readonly MIGRATION_LOCK_WAIT_MINUTES=1440
+
+init_database() {
+  common::log DEBUG "Started"
+
+  common::log INFO "If another node is already migrating, this start waits for it to complete."
+  common::apply_schema_migrations smp "${MIGRATION_LOCK_WAIT_MINUTES}" || exit 1
+
+  common::log DEBUG "Done"
+}
+
+init_database

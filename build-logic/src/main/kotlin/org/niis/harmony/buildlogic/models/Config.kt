@@ -47,6 +47,7 @@ data class DebConfig(
   val sign: Provider<Boolean>,
   val keyId: Provider<String>,
   val packageName: Provider<String>,
+  val revision: Provider<Int>,
   val gpgHome: Provider<String>
 )
 
@@ -58,6 +59,7 @@ data class DockerTargetConfig(
   val trackBase: Provider<Boolean>,
   val pullPolicy: Provider<PullPolicy>,
   val provenanceEnabled: Provider<Boolean>,
+  val cacheEnabled: Provider<Boolean>,
   val baseImageDigests: Provider<Map<String, String?>>
 )
 
@@ -68,6 +70,23 @@ data class BuildInfoConfig(
 )
 
 data class VendorConfig(
-  val resolveVersion: (dependency: String) -> Provider<String>,
+  val resolveSource: (dependency: String) -> VendorSource,
   val resolveNotation: (dependency: String, version: String, classifier: String?) -> String
 )
+
+data class VendorPin(
+  val version: String,
+  val sha256: String
+)
+
+sealed interface VendorSource {
+
+  data class Pom(
+    val pin: Provider<VendorPin>,
+    val sha256Origin: Provider<String>
+  ) : VendorSource
+
+  data class Property(
+    val version: String
+  ) : VendorSource
+}

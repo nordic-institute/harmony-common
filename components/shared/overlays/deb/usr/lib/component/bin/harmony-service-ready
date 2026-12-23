@@ -1,0 +1,26 @@
+#!/bin/bash
+
+set -Eeuo pipefail
+
+# A SIGTERM while this gate runs is systemd's own verdict, a stop or a start
+# timeout, and systemd can stop the unit from the moment it runs this file.
+trap 'exit 0' TERM
+
+PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+readonly PKG_DIR
+# shellcheck source=components/shared/overlays/deb/usr/lib/component/lib/harmony-deb
+source "${PKG_DIR}/lib/harmony-deb" || exit 1
+
+trap common::report_errexit ERR
+
+readonly COMMON_STAGE="service-ready"
+
+service_ready() {
+  if [[ -n "${HARMONY_RESOLVE_DONE+set}" ]]; then
+    common::die "HARMONY_RESOLVE_DONE is a reserved name the launch sets itself and a drop-in of ${DEB_PACKAGE}.service declares it: remove that declaration from /etc/systemd/system/${DEB_PACKAGE}.service.d/ and run systemctl daemon-reload."
+  fi
+  deb::wait_for_main_environment "${MAINPID}"
+  deb::wait_until_serving "${HARMONY_SERVER_LOCAL_SOCKET_PATH}" "${HARMONY_SERVER_READINESS_PATH}" "${MAINPID}"
+}
+
+service_ready

@@ -1,0 +1,3 @@
+external-sources=true
+source-path=SCRIPTDIR
+enable=avoid-negated-conditions,avoid-nullary-conditions,deprecate-which,useless-use-of-cat,quote-safe-variables,require-double-brackets,require-variable-braces,add-default-case,check-extra-masked-returns

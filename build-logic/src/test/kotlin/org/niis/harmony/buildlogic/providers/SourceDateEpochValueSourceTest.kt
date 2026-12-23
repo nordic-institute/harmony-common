@@ -46,8 +46,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = listOf("/usr/bin/git", "log", "-1", "--format=%ct"),
         workingDir = any(),
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -66,8 +65,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = listOf("/usr/bin/git", "log", "-1", "--format=%ct"),
         workingDir = project.projectDir,
-        timeoutSeconds = 5,
-        environment = any()
+        timeoutSeconds = 5
       )
     }
   }
@@ -78,7 +76,7 @@ class SourceDateEpochValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 128,
       stdout = "",
@@ -102,7 +100,7 @@ class SourceDateEpochValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 0,
       stdout = "not-a-number\n",
@@ -126,7 +124,7 @@ class SourceDateEpochValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 0,
       stdout = "  $expectedTimestamp  \n",
@@ -151,8 +149,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = customRepoDir,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -171,8 +168,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = customRepoDir,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     }
   }
@@ -191,8 +187,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = repoDir1,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -203,8 +198,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = repoDir2,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -233,8 +227,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = validRepoDir,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 0,
@@ -245,8 +238,7 @@ class SourceDateEpochValueSourceTest {
       ProcessRunner.execute(
         command = any(),
         workingDir = invalidRepoDir,
-        timeoutSeconds = any(),
-        environment = any()
+        timeoutSeconds = any()
       )
     } returns ProcessRunner.Result(
       exitCode = 128,
@@ -287,7 +279,7 @@ class SourceDateEpochValueSourceTest {
 
     mockkObject(ProcessRunner)
     every {
-      ProcessRunner.execute(any(), any(), any(), any())
+      ProcessRunner.execute(any(), any(), any())
     } returns ProcessRunner.Result(
       exitCode = 128,
       stdout = "",

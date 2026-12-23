@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+environment_dir="/run/s6/container_environment"
+socket="$(< "${environment_dir}/HARMONY_SERVER_LOCAL_SOCKET_PATH")"
+path="$(< "${environment_dir}/HARMONY_SERVER_READINESS_PATH")"
+
+code="$(curl -s -m 4 -o /dev/null -w '%{http_code}' --unix-socket "${socket}" "http://localhost${path}" 2>/dev/null || true)"
+case "${code}" in
+  2??) exit 0 ;;
+  *)   exit 1 ;;
+esac
