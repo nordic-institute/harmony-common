@@ -322,7 +322,10 @@ main() {
 
   migration_3_0_0_adapter::prepare_directories
   migration_3_0_0_secrets::relabel_ledger
-  common::apply_schema_migrations "${COMPONENT}" || exit 1
+  if ! common::apply_schema_migrations "${COMPONENT}"; then
+    common::log ERROR "The migration stopped in its schema stage: the lines above carry the cause. If it has modified the database, restore the coherent backup before repeating the migration."
+    exit 1
+  fi
   MIGRATION_3_0_0_SECRETS_DRY_RUN=false migration_3_0_0_adapter::migrate_secrets "${origin}"
 
   tool_status=0
